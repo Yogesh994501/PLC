@@ -1,20 +1,31 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { SegmentedPillGroup, SpecularButton, SquishSwitch } from './ui/MicroButtons';
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   Cpu,
+  Download,
   FileCode2,
+  FileSpreadsheet,
+  FileText,
   History,
   Layers,
   Loader2,
+  Pause,
+  Play,
   Plus,
+  Printer,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
+  StepForward,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   DeviceFamily,
@@ -22,6 +33,25 @@ import type {
   PLCProject as UniversalPLCProject,
   UniversalDataType,
 } from '../../packages/shared-types/src/index';
+import { validateUniversalProject } from '../../packages/ladder-core/src/index';
+import { manufacturerRegistry } from '../../manufacturers/core/index';
+import {
+  buildGXWorks3CompatibilityReport,
+  compileProjectToMitsubishiIR,
+  formatMitsubishiInstructionList,
+  validateFX5UProject,
+  type FX5UCpuModel,
+} from '../../manufacturers/mitsubishi/index';
+import {
+  PLCSimulatorEngine,
+  SIMULATION_SAFETY_NOTICE,
+  type SimulatorSnapshot,
+} from '../../packages/plc-simulator/src/index';
+import {
+  exportProjectFile,
+  resolveDefaultTargetSelection,
+  type ProjectFormatId,
+} from '../../packages/plc-import-export/src/index';
 import { LadderRenderer } from '../../packages/ladder-renderer/src/index';
 import type { LadderRenderThemeName } from '../../packages/ladder-renderer/src/types';
 import type {
@@ -37,6 +67,7 @@ import {
   MANDATORY_GX3_HONESTY_NOTICE,
   validateIOAssignments,
 } from '../../services/api/app/ai/safety/index';
+import { UnifiedExportModal, printHtmlSafely, triggerDownload } from './UnifiedExportModal';
 import { VoiceRequirementInput } from './VoiceRequirementInput';
 
 const HISTORY_STORAGE_KEY = 'plc_genius_ai_gen_history_v1';
@@ -73,10 +104,23 @@ const EXAMPLE_REQUIREMENTS = [
   },
 ];
 
-const PLC_MODELS_BY_MANUFACTURER: Record<'mitsubishi' | 'universal', string[]> = {
-  mitsubishi: ['FX5U-32MR/ES', 'FX5U-64MT/ES', 'FX5U-80MR/ES'],
-  universal: ['Generic IEC 61131-3 PLC'],
-};
+const AI_MANUFACTURER_LIST: Array<{ id: ManufacturerIdentifier; label: string }> = [
+  { id: 'mitsubishi', label: 'Mitsubishi Electric (MELSEC iQ-F / FX5U)' },
+  { id: 'siemens', label: 'Siemens (SIMATIC S7-1200 / S7-1500)' },
+  { id: 'rockwell', label: 'Rockwell Automation (CompactLogix / ControlLogix)' },
+  { id: 'omron', label: 'Omron (Sysmac NX / NJ)' },
+  { id: 'schneider', label: 'Schneider Electric (Modicon M241 / M251)' },
+  { id: 'universal', label: 'Universal IEC 61131-3' },
+];
+
+function getPlcModelsForManufacturer(mfg: ManufacturerIdentifier): string[] {
+  const adapter = manufacturerRegistry.getAdapter(mfg);
+  if (adapter && adapter.families.length > 0) {
+    const models = adapter.families.flatMap((f) => f.models.map((m) => m.id));
+    if (models.length > 0) return models;
+  }
+  return ['Generic IEC 61131-3 PLC'];
+}
 
 function defaultFamilyForIOType(ioType: ExtractedIOItem['ioType']): {
   deviceFamily: DeviceFamily;
@@ -88,38 +132,70 @@ function defaultFamilyForIOType(ioType: ExtractedIOItem['ioType']): {
       return {
         deviceFamily: 'OUTPUT',
         dataType: 'BOOL',
-        defaultAddr: (m, i) => (m === 'mitsubishi' ? `Y${i.toString(8)}` : `Q_${i}`),
+        defaultAddr: (m, i) => {
+          if (m === 'mitsubishi') return `Y${i.toString(8)}`;
+          if (m === 'siemens' || m === 'schneider') return `%Q0.${i % 8}`;
+          if (m === 'omron') return `100.${String(i % 16).padStart(2, '0')}`;
+          if (m === 'rockwell') return `Out_${i}`;
+          return `Q_${i}`;
+        },
       };
     case 'INTERNAL_RELAY':
       return {
         deviceFamily: 'INTERNAL_RELAY',
         dataType: 'BOOL',
-        defaultAddr: (m, i) => (m === 'mitsubishi' ? `M${i}` : `M_${i}`),
+        defaultAddr: (m, i) => {
+          if (m === 'mitsubishi') return `M${i}`;
+          if (m === 'siemens') return `%M0.${i % 8}`;
+          if (m === 'schneider') return `%M${i}`;
+          if (m === 'omron') return `W0.${String(i % 16).padStart(2, '0')}`;
+          return `M_${i}`;
+        },
       };
     case 'TIMER':
       return {
         deviceFamily: 'TIMER',
         dataType: 'TIME',
-        defaultAddr: (m, i) => (m === 'mitsubishi' ? `T${i}` : `TON_${i}`),
+        defaultAddr: (m, i) => {
+          if (m === 'mitsubishi') return `T${i}`;
+          if (m === 'schneider') return `%TM${i}`;
+          if (m === 'omron') return `T${String(i).padStart(4, '0')}`;
+          return `TON_${i}`;
+        },
       };
     case 'COUNTER':
       return {
         deviceFamily: 'COUNTER',
         dataType: 'INT',
-        defaultAddr: (m, i) => (m === 'mitsubishi' ? `C${i}` : `CTU_${i}`),
+        defaultAddr: (m, i) => {
+          if (m === 'mitsubishi') return `C${i}`;
+          if (m === 'schneider') return `%C${i}`;
+          if (m === 'omron') return `C${String(i).padStart(4, '0')}`;
+          return `CTU_${i}`;
+        },
       };
     case 'DATA_REGISTER':
       return {
         deviceFamily: 'DATA_REGISTER',
         dataType: 'INT',
-        defaultAddr: (m, i) => (m === 'mitsubishi' ? `D${i}` : `D_${i}`),
+        defaultAddr: (m, i) => {
+          if (m === 'mitsubishi' || m === 'omron') return `D${i}`;
+          if (m === 'siemens' || m === 'schneider') return `%MW${i}`;
+          return `D_${i}`;
+        },
       };
     case 'INPUT':
     default:
       return {
         deviceFamily: 'INPUT',
         dataType: 'BOOL',
-        defaultAddr: (m, i) => (m === 'mitsubishi' ? `X${i.toString(8)}` : `I_${i}`),
+        defaultAddr: (m, i) => {
+          if (m === 'mitsubishi') return `X${i.toString(8)}`;
+          if (m === 'siemens' || m === 'schneider') return `%I0.${i % 8}`;
+          if (m === 'omron') return `0.${String(i % 16).padStart(2, '0')}`;
+          if (m === 'rockwell') return `In_${i}`;
+          return `I_${i}`;
+        },
       };
   }
 }
@@ -160,7 +236,7 @@ export interface AIGeneratorPageProps {
 export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEditor }) => {
   // Left Panel Config
   const [projectName, setProjectName] = useState(EXAMPLE_REQUIREMENTS[0].projectName);
-  const [manufacturer, setManufacturer] = useState<'mitsubishi' | 'universal'>('mitsubishi');
+  const [manufacturer, setManufacturer] = useState<ManufacturerIdentifier>('mitsubishi');
   const [plcModel, setPlcModel] = useState('FX5U-32MR/ES');
   const [providers, setProviders] = useState<ProviderDescriptor[]>([]);
   const [selectedProvider, setSelectedProvider] = useState<AIProviderId>('gemini');
@@ -178,7 +254,9 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
   const [ioTable, setIoTable] = useState<ExtractedIOItem[]>([]);
   const [ioConfirmed, setIoConfirmed] = useState(false);
 
-  // Generation Preview State
+  // Generation Preview (Diagram-First) & Interactive Simulator/Export State
+  const previewSvgRef = useRef<SVGSVGElement | null>(null);
+  const simEngineRef = useRef<PLCSimulatorEngine | null>(null);
   const [preview, setPreview] = useState<GenerationPreviewResponse | null>(null);
   const [activeStage, setActiveStage] = useState<'requirements' | 'preview'>('requirements');
   const [previewTab, setPreviewTab] = useState<'diagram' | 'il'>('diagram');
@@ -189,6 +267,12 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
     selectedRungId: string | null;
     selectedElementId: string | null;
   }>({ selectedRungId: null, selectedElementId: null });
+  const [simActive, setSimActive] = useState(false);
+  const [simSnapshot, setSimSnapshot] = useState<SimulatorSnapshot | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [docsMenuOpen, setDocsMenuOpen] = useState(false);
+  const [advancedMenuOpen, setAdvancedMenuOpen] = useState(false);
+  const [stageNotice, setStageNotice] = useState<string | null>(null);
 
   // Load server-configured AI providers (zero credentials sent to frontend)
   useEffect(() => {
@@ -216,12 +300,23 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
   }, []);
 
   // Keep PLC model synced when manufacturer switches
-  const handleManufacturerChange = (nextMfg: 'mitsubishi' | 'universal') => {
+  const handleManufacturerChange = (nextMfg: ManufacturerIdentifier) => {
     setManufacturer(nextMfg);
-    const models = PLC_MODELS_BY_MANUFACTURER[nextMfg];
+    const models = getPlcModelsForManufacturer(nextMfg);
     setPlcModel(models[0]);
     setIoConfirmed(false);
   };
+
+  // Run simulator scan loop cleanly while Stage 2 simulator is active & running
+  useEffect(() => {
+    if (!simActive || simSnapshot?.status !== 'RUNNING') return;
+    const handle = window.setInterval(() => {
+      const engine = simEngineRef.current;
+      if (!engine) return;
+      setSimSnapshot(engine.stepScan());
+    }, 120);
+    return () => window.clearInterval(handle);
+  }, [simActive, simSnapshot?.status]);
 
   // Real-time deterministic I/O validation (identical rules as server)
   const ioIssues = useMemo(
@@ -383,6 +478,12 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
       setPreview(data);
       setActiveStage('preview');
       setPreviewTab('diagram');
+      simEngineRef.current = null;
+      setSimActive(false);
+      setSimSnapshot(null);
+      setDocsMenuOpen(false);
+      setAdvancedMenuOpen(false);
+      setStageNotice(null);
 
       const nextHistory: GenerationHistoryItem[] = [
         {
@@ -458,6 +559,223 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
 
   const previewNetwork = preview?.project.programs[0]?.networks[0] ?? null;
 
+  const previewListing = useMemo(() => {
+    if (!preview) return null;
+    if (preview.mitsubishiILText) {
+      return {
+        label: 'FX5U Instruction List (IL)',
+        text: preview.mitsubishiILText,
+      };
+    }
+    const adapter = manufacturerRegistry.getAdapter(preview.project.manufacturer);
+    const compiled = adapter?.compilePreview?.(preview.project);
+    if (compiled?.text) {
+      return {
+        label: `${adapter?.name ?? preview.project.manufacturer.toUpperCase()} Exchange Preview`,
+        text: compiled.text,
+      };
+    }
+    return null;
+  }, [preview]);
+
+  const handleValidateLogic = () => {
+    if (!preview) return;
+    const structuralValidation = validateUniversalProject(preview.project);
+    const ioIssues = validateIOAssignments(preview.ioTable, preview.project.manufacturer);
+    const fx5uCpu = (preview.plcModel || preview.project.plcModel || 'FX5U-32MR/ES') as FX5UCpuModel;
+    const mitsubishiValidation =
+      preview.project.manufacturer === 'mitsubishi'
+        ? validateFX5UProject(preview.project, fx5uCpu)
+        : undefined;
+    const mitsubishiIR =
+      preview.project.manufacturer === 'mitsubishi'
+        ? compileProjectToMitsubishiIR(preview.project, undefined, fx5uCpu)
+        : undefined;
+    const mitsubishiILText = mitsubishiIR ? formatMitsubishiInstructionList(mitsubishiIR) : undefined;
+    const compatibilityReport =
+      preview.project.manufacturer === 'mitsubishi'
+        ? buildGXWorks3CompatibilityReport(preview.project, fx5uCpu)
+        : undefined;
+
+    const mfgValidation =
+      preview.project.manufacturer !== 'mitsubishi' && preview.project.manufacturer !== 'universal'
+        ? manufacturerRegistry.validateForManufacturer(
+            preview.project,
+            preview.project.manufacturer,
+            preview.plcModel,
+            preview.project.firmwareVersion
+          )
+        : undefined;
+
+    const blockingReasons: string[] = [];
+    if (!structuralValidation.valid) {
+      blockingReasons.push(
+        `Universal structural validation found ${structuralValidation.errorCount} error(s).`
+      );
+    }
+    const ioErrors = ioIssues.filter((i) => i.severity === 'error');
+    if (ioErrors.length > 0) {
+      blockingReasons.push(`Confirmed I/O table has ${ioErrors.length} blocking error(s).`);
+    }
+    if (mitsubishiValidation && !mitsubishiValidation.valid) {
+      blockingReasons.push(
+        `Mitsubishi FX5U validation found ${mitsubishiValidation.errorCount} error(s).`
+      );
+    }
+    if (mitsubishiValidation && mitsubishiValidation.unsupportedInstructions.length > 0) {
+      blockingReasons.push(
+        `Detected ${mitsubishiValidation.unsupportedInstructions.length} unsupported FX5U instruction(s).`
+      );
+    }
+    if (mfgValidation && !mfgValidation.valid) {
+      blockingReasons.push(
+        `${preview.project.manufacturer.toUpperCase()} (${mfgValidation.cpuModel}) validation found ${mfgValidation.errorCount} error(s).`
+      );
+    }
+
+    const updated: GenerationPreviewResponse = {
+      ...preview,
+      structuralValidation,
+      mitsubishiValidation,
+      mitsubishiIR,
+      mitsubishiILText,
+      compatibilityReport,
+      manufacturerValidationErrorCount: mfgValidation?.errorCount,
+      manufacturerValidationWarningCount: mfgValidation?.warningCount,
+      manufacturerValidationMessages: mfgValidation?.issues.map((iss) => ({
+        code: iss.errorCode,
+        severity: iss.severity,
+        message: iss.message,
+        suggestion: iss.suggestion,
+      })),
+      canImport: blockingReasons.length === 0,
+      blockingReasons,
+    };
+    setPreview(updated);
+    const totalErrors =
+      structuralValidation.errorCount +
+      ioErrors.length +
+      (mitsubishiValidation?.errorCount ?? mfgValidation?.errorCount ?? 0);
+    const totalWarnings =
+      structuralValidation.warningCount +
+      (mitsubishiValidation?.warningCount ?? mfgValidation?.warningCount ?? 0);
+    setStageNotice(
+      totalErrors === 0
+        ? `Validation passed cleanly (${totalErrors} errors, ${totalWarnings} warnings). Ready to edit, simulate, or export.`
+        : `Validation found ${totalErrors} blocking error(s) and ${totalWarnings} warning(s). Review diagnostics on the right.`
+    );
+  };
+
+  const ensureSimEngine = (proj: UniversalPLCProject): PLCSimulatorEngine => {
+    if (!simEngineRef.current) {
+      simEngineRef.current = new PLCSimulatorEngine(proj);
+    }
+    return simEngineRef.current;
+  };
+
+  const handleStartOrToggleSimulation = () => {
+    if (!preview) return;
+    const engine = ensureSimEngine(preview.project);
+    if (!simActive) {
+      setSimActive(true);
+      const snap = engine.start();
+      setSimSnapshot(engine.stepScan());
+      setStageNotice(
+        `Interactive PLC scan simulation started (${snap.plcModel}). Toggle physical inputs below to test logic.`
+      );
+      return;
+    }
+    const current = engine.getSnapshot();
+    const nextSnap = current.status === 'RUNNING' ? engine.pause() : engine.start();
+    setSimSnapshot(nextSnap);
+  };
+
+  const handleStepSimulation = () => {
+    if (!preview) return;
+    const engine = ensureSimEngine(preview.project);
+    setSimActive(true);
+    setSimSnapshot(engine.stepScan());
+  };
+
+  const handleResetSimulation = () => {
+    if (!preview) return;
+    const engine = ensureSimEngine(preview.project);
+    setSimSnapshot(engine.reset());
+  };
+
+  const handleStopSimulation = () => {
+    simEngineRef.current?.stop();
+    setSimActive(false);
+    setSimSnapshot(null);
+  };
+
+  const handleToggleSimInput = (address: string) => {
+    if (!preview) return;
+    const engine = ensureSimEngine(preview.project);
+    engine.togglePhysicalInput(address);
+    const snap = engine.stepScan();
+    setSimSnapshot(snap);
+  };
+
+  const serializePreviewSvg = (): string | undefined => {
+    const svg = previewSvgRef.current;
+    if (!svg || typeof XMLSerializer === 'undefined') return undefined;
+    try {
+      return new XMLSerializer().serializeToString(svg);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const handleExportDoc = (format: ProjectFormatId) => {
+    if (!preview) return;
+    setDocsMenuOpen(false);
+    setAdvancedMenuOpen(false);
+    const res = exportProjectFile({
+      project: preview.project,
+      format,
+      targetSelection: resolveDefaultTargetSelection(preview.project),
+      svgMarkup: format === 'ladder_svg' ? serializePreviewSvg() : undefined,
+    });
+    if (!res.ok || !res.artifact) {
+      setErrorBanner(res.errors[0] || res.honestyNotice || 'Documentation export failed.');
+      return;
+    }
+    if (format === 'generic_html_doc' && printHtmlSafely(res.artifact.content)) {
+      setStageNotice(`Opened printable documentation view for ${preview.project.name}.`);
+      return;
+    }
+    triggerDownload(
+      res.artifact.fileName,
+      res.artifact.binaryBytes ?? res.artifact.content,
+      res.artifact.mimeType
+    );
+    setStageNotice(`Downloaded documentation artifact: ${res.artifact.fileName}`);
+  };
+
+  const handleExportAdvanced = (format: ProjectFormatId) => {
+    if (!preview) return;
+    setAdvancedMenuOpen(false);
+    setDocsMenuOpen(false);
+    const res = exportProjectFile({
+      project: preview.project,
+      format,
+      targetSelection: resolveDefaultTargetSelection(preview.project),
+    });
+    if (!res.ok || !res.artifact) {
+      setErrorBanner(res.errors[0] || res.honestyNotice || 'Internal backup export failed.');
+      return;
+    }
+    triggerDownload(
+      res.artifact.fileName,
+      res.artifact.binaryBytes ?? res.artifact.content,
+      res.artifact.mimeType
+    );
+    setStageNotice(
+      `Exported internal backup ${res.artifact.fileName} (not a vendor PLC project file).`
+    );
+  };
+
   return (
     <main
       data-testid="ai-generator-workspace"
@@ -523,10 +841,10 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
           data-testid="ai-generation-preview"
           className="flex flex-1 flex-col overflow-hidden"
         >
-          {/* Preview Action Header */}
+          {/* Preview Action Header (Diagram-First Workspace with 6 Core Engineering Actions) */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#141B26] px-4 py-2.5">
-            <div>
-              <div className="flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-white">{preview.project.name}</h2>
                 <span className="rounded border border-white/[0.1] bg-[#1B2331] px-2 py-0.5 font-mono text-[10px] text-blue-300">
                   {preview.manufacturer.toUpperCase()} · {preview.plcModel}
@@ -542,7 +860,184 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <SpecularButton
+                variant="primary"
+                size="sm"
+                data-testid="ai-edit-diagram-btn"
+                onClick={() => onImportIntoEditor(preview.project)}
+                className="font-semibold"
+              >
+                Edit Diagram
+                <ArrowRight className="h-3.5 w-3.5" />
+              </SpecularButton>
+
+              <SpecularButton
+                variant="surface"
+                size="sm"
+                data-testid="ai-validate-logic-btn"
+                onClick={handleValidateLogic}
+                className="font-medium"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                Validate Logic
+              </SpecularButton>
+
+              <SpecularButton
+                variant="surface"
+                size="sm"
+                data-testid="ai-run-sim-btn"
+                onClick={handleStartOrToggleSimulation}
+                className={`font-medium ${simActive && simSnapshot?.status === 'RUNNING' ? '!border-emerald-500/60 !text-emerald-300' : ''}`}
+              >
+                {simActive && simSnapshot?.status === 'RUNNING' ? (
+                  <Pause className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Play className="h-3.5 w-3.5 text-cyan-400" />
+                )}
+                {simActive
+                  ? simSnapshot?.status === 'RUNNING'
+                    ? 'Pause Simulation'
+                    : 'Resume Simulation'
+                  : 'Run Simulation'}
+              </SpecularButton>
+
+              <SpecularButton
+                variant="surface"
+                size="sm"
+                data-testid="ai-export-plc-btn"
+                onClick={() => {
+                  setDocsMenuOpen(false);
+                  setAdvancedMenuOpen(false);
+                  setExportModalOpen(true);
+                }}
+                className="font-medium !border-blue-500/50 !text-blue-200"
+              >
+                <Download className="h-3.5 w-3.5 text-blue-400" />
+                Export PLC Project
+              </SpecularButton>
+
+              {/* Documentation Export Dropdown */}
+              <div className="relative">
+                <SpecularButton
+                  variant="surface"
+                  size="sm"
+                  data-testid="ai-export-docs-btn"
+                  onClick={() => {
+                    setAdvancedMenuOpen(false);
+                    setDocsMenuOpen((o) => !o);
+                  }}
+                  className="font-medium"
+                >
+                  <FileText className="h-3.5 w-3.5 text-indigo-300" />
+                  Export Ladder Documentation
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                </SpecularButton>
+                {docsMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Export Ladder Documentation Formats"
+                    className="absolute right-0 z-30 mt-1 w-64 rounded-lg border border-white/[0.12] bg-[#141A24] p-1.5 text-xs shadow-2xl"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleExportDoc('generic_pdf_doc')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-blue-400" />
+                      Engineering Package PDF (.pdf)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportDoc('generic_html_doc')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <Printer className="h-3.5 w-3.5 text-indigo-400" />
+                      Printable Ladder Report (HTML/Print)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportDoc('ladder_svg')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <Layers className="h-3.5 w-3.5 text-emerald-400" />
+                      Vector Ladder Diagram (.ladder.svg)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportDoc('human_report')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-amber-300" />
+                      Verification Report (.report.txt)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportDoc('generic_csv_io')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5 text-cyan-300" />
+                      I/O Assignment Table (.io.csv)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportDoc('generic_csv_symbols')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5 text-purple-300" />
+                      Symbol &amp; Tag Table (.symbols.csv)
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Advanced / Developer Export Dropdown (Optional JSON backups only) */}
+              <div className="relative">
+                <SpecularButton
+                  variant="surface"
+                  size="sm"
+                  data-testid="ai-advanced-export-btn"
+                  onClick={() => {
+                    setDocsMenuOpen(false);
+                    setAdvancedMenuOpen((o) => !o);
+                  }}
+                  className="font-medium text-[#B8C4D4]"
+                >
+                  <Wrench className="h-3.5 w-3.5 text-slate-400" />
+                  Advanced Export
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                </SpecularButton>
+                {advancedMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Advanced Developer Backup Formats"
+                    className="absolute right-0 z-30 mt-1 w-64 rounded-lg border border-amber-500/30 bg-[#141A24] p-1.5 text-xs shadow-2xl"
+                  >
+                    <div className="border-b border-white/[0.08] px-2.5 py-1 text-[10px] text-amber-300">
+                      Internal backups only — never vendor PLC files.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleExportAdvanced('plcgenius_json')}
+                      className="mt-1 flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5 text-amber-300" />
+                      Internal Project Backup (.plc.json)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportAdvanced('compat_json')}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[#E2E8F0] hover:bg-[#1E2736]"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5 text-slate-300" />
+                      Compatibility Report JSON (.compat.json)
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <span className="hidden sm:inline h-5 w-px bg-white/[0.12] mx-0.5" aria-hidden="true" />
+
               <SpecularButton
                 variant="surface"
                 size="sm"
@@ -561,19 +1056,25 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                 <RefreshCw className={`h-3.5 w-3.5 ${generating ? 'animate-spin' : ''}`} />
                 Regenerate
               </SpecularButton>
-              <SpecularButton
-                variant="primary"
-                size="sm"
-                data-testid="accept-import-editor-btn"
-                disabled={!preview.canImport}
-                onClick={() => onImportIntoEditor(preview.project)}
-                className="font-semibold"
-              >
-                Accept &amp; Import into Editor
-                <ArrowRight className="h-3.5 w-3.5" />
-              </SpecularButton>
             </div>
           </div>
+
+          {stageNotice && (
+            <div
+              data-testid="ai-stage-notice"
+              className="flex items-center justify-between gap-2 border-b border-blue-500/30 bg-blue-950/35 px-4 py-1.5 text-xs text-blue-100"
+            >
+              <span>{stageNotice}</span>
+              <button
+                type="button"
+                onClick={() => setStageNotice(null)}
+                className="text-blue-200 hover:text-white"
+                aria-label="Dismiss stage notice"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Key Engineering Metrics Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-px border-b border-[#2A313C] bg-[#2A313C] text-xs">
@@ -609,7 +1110,9 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
             </div>
             <div className="bg-[#161B23] px-3.5 py-2">
               <div className="text-[10px] uppercase tracking-wider text-[#8F9BAE]">
-                {preview.manufacturer === 'mitsubishi' ? 'FX5U Validation' : 'Import Gate'}
+                {preview.manufacturer === 'mitsubishi'
+                  ? 'FX5U Validation'
+                  : `${preview.manufacturer.toUpperCase()} Validation`}
               </div>
               <div
                 className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
@@ -620,9 +1123,13 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                   ? preview.mitsubishiValidation.valid
                     ? `PASS (${preview.mitsubishiValidation.warningCount}W)`
                     : `FAIL (${preview.mitsubishiValidation.errorCount}E)`
-                  : preview.canImport
-                    ? 'READY TO IMPORT'
-                    : 'BLOCKED'}
+                  : typeof preview.manufacturerValidationErrorCount === 'number'
+                    ? preview.manufacturerValidationErrorCount === 0
+                      ? `PASS (${preview.manufacturerValidationWarningCount ?? 0}W)`
+                      : `FAIL (${preview.manufacturerValidationErrorCount}E)`
+                    : preview.canImport
+                      ? 'READY TO EDIT'
+                      : 'BLOCKED'}
               </div>
             </div>
           </div>
@@ -650,9 +1157,9 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                     }`}
                   >
                     <Layers className="h-3.5 w-3.5" />
-                    SVG Ladder Diagram
+                    Visual Ladder Diagram
                   </button>
-                  {preview.mitsubishiILText && (
+                  {previewListing && (
                     <button
                       type="button"
                       onClick={() => setPreviewTab('il')}
@@ -663,7 +1170,7 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                       }`}
                     >
                       <FileCode2 className="h-3.5 w-3.5" />
-                      FX5U Instruction List (IL)
+                      {previewListing.label}
                     </button>
                   )}
                 </div>
@@ -684,6 +1191,90 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                 )}
               </div>
 
+              {/* Inline Interactive Simulator Control Bar when Simulation is Active */}
+              {simActive && simSnapshot && (
+                <div
+                  data-testid="ai-sim-strip"
+                  className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-[#0D1622] px-3 py-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded border border-amber-500/40 bg-amber-950/50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                      {SIMULATION_SAFETY_NOTICE}
+                    </span>
+                    <span className="font-mono text-emerald-300 tabular-nums">
+                      Scan #{simSnapshot.scanNumber} · {simSnapshot.virtualClockMs}ms
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="ai-sim-step-btn"
+                      onClick={handleStepSimulation}
+                      className="inline-flex items-center gap-1 rounded border border-[#2F3947] bg-[#161F2D] px-2 py-0.5 text-white hover:border-blue-500"
+                    >
+                      <StepForward className="h-3 w-3 text-cyan-300" />
+                      Single Scan
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="ai-sim-reset-btn"
+                      onClick={handleResetSimulation}
+                      className="inline-flex items-center gap-1 rounded border border-[#2F3947] bg-[#161F2D] px-2 py-0.5 text-[#D7DEE8] hover:border-blue-500"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStopSimulation}
+                      className="inline-flex items-center gap-1 rounded border border-[#2F3947] bg-[#161F2D] px-2 py-0.5 text-[#9AA6B8] hover:text-white"
+                    >
+                      Stop
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] uppercase tracking-wider text-[#8F9BAE]">
+                      Inputs:
+                    </span>
+                    {simSnapshot.devices
+                      .filter((d) => d.writableInput)
+                      .map((dev) => {
+                        const on = Boolean(simSnapshot.memory.physicalInputs[dev.address]);
+                        return (
+                          <button
+                            key={dev.address}
+                            type="button"
+                            data-testid={`ai-sim-input-${dev.address}`}
+                            onClick={() => handleToggleSimInput(dev.address)}
+                            className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
+                              on
+                                ? 'border-emerald-400 bg-emerald-600/30 text-emerald-200'
+                                : 'border-[#313B4A] bg-[#141B26] text-[#9AA6B8] hover:border-blue-500 hover:text-white'
+                            }`}
+                          >
+                            {dev.address} ({dev.symbol || dev.address}): {on ? 'ON' : 'OFF'}
+                          </button>
+                        );
+                      })}
+                    <span className="ml-2 text-[10px] uppercase tracking-wider text-[#8F9BAE]">
+                      Outputs:
+                    </span>
+                    {Object.entries(simSnapshot.memory.physicalOutputs).map(([addr, val]) => (
+                      <span
+                        key={addr}
+                        data-testid={`ai-sim-output-${addr}`}
+                        className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          val
+                            ? 'border-emerald-400 bg-emerald-950/60 text-emerald-300'
+                            : 'border-[#2B3340] bg-[#11151C] text-[#7F8C9F]'
+                        }`}
+                      >
+                        {addr}: {val ? 'ON' : 'OFF'}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div
                 className={`flex-1 overflow-hidden ${
                   previewTab === 'diagram' && diagramTheme === 'engineering'
@@ -694,6 +1285,8 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                 {previewTab === 'diagram' && previewNetwork ? (
                   <LadderRenderer
                     network={previewNetwork}
+                    svgRef={previewSvgRef}
+                    powerFlow={simActive ? simSnapshot?.powerFlow : undefined}
                     display={{
                       theme: diagramTheme,
                       showGrid: true,
@@ -720,8 +1313,8 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                 ) : (
                   <div className="h-full overflow-auto p-4">
                     <pre className="rounded border border-[#2A313C] bg-[#0F131A] p-4 font-mono text-xs leading-relaxed text-[#D7E3F4] whitespace-pre-wrap">
-                      {preview.mitsubishiILText ||
-                        'Instruction List is available for Mitsubishi FX5U projects.'}
+                      {previewListing?.text ||
+                        'Vendor code listing is not generated for generic IEC projects; open Export PLC Project for PLCopen XML.'}
                     </pre>
                   </div>
                 )}
@@ -818,7 +1411,9 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                 <div className="mt-1.5 space-y-1.5">
                   {preview.structuralValidation.issues.length === 0 &&
                   (!preview.mitsubishiValidation ||
-                    preview.mitsubishiValidation.diagnostics.length === 0) ? (
+                    preview.mitsubishiValidation.diagnostics.length === 0) &&
+                  (!preview.manufacturerValidationMessages ||
+                    preview.manufacturerValidationMessages.length === 0) ? (
                     <div className="flex items-center gap-2 rounded border border-emerald-700/50 bg-emerald-950/30 px-2.5 py-2 text-emerald-200">
                       <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                       <span>All structural and manufacturer checks passed cleanly.</span>
@@ -849,6 +1444,19 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                         >
                           <div className="font-mono text-[10px] font-bold">{d.errorCode}</div>
                           <div>{d.message}</div>
+                        </div>
+                      ))}
+                      {preview.manufacturerValidationMessages?.map((m, idx) => (
+                        <div
+                          key={`v_${idx}`}
+                          className={`rounded border px-2.5 py-1.5 ${
+                            m.severity === 'error'
+                              ? 'border-red-700/60 bg-red-950/40 text-red-200'
+                              : 'border-amber-700/50 bg-amber-950/30 text-amber-200'
+                          }`}
+                        >
+                          <div className="font-mono text-[10px] font-bold">{m.code}</div>
+                          <div>{m.message}</div>
                         </div>
                       ))}
                     </>
@@ -896,12 +1504,15 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                   id="ai-manufacturer"
                   value={manufacturer}
                   onChange={(e) =>
-                    handleManufacturerChange(e.target.value as 'mitsubishi' | 'universal')
+                    handleManufacturerChange(e.target.value as ManufacturerIdentifier)
                   }
                   className="w-full rounded border border-[#2F3947] bg-[#11151C] px-2.5 py-1.5 text-xs text-white focus:border-blue-500 focus:outline-none"
                 >
-                  <option value="mitsubishi">Mitsubishi Electric (MELSEC iQ-F)</option>
-                  <option value="universal">Universal IEC 61131-3</option>
+                  {AI_MANUFACTURER_LIST.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -918,7 +1529,7 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                   onChange={(e) => setPlcModel(e.target.value)}
                   className="w-full rounded border border-[#2F3947] bg-[#11151C] px-2.5 py-1.5 text-xs text-white focus:border-blue-500 focus:outline-none"
                 >
-                  {PLC_MODELS_BY_MANUFACTURER[manufacturer].map((model) => (
+                  {getPlcModelsForManufacturer(manufacturer).map((model) => (
                     <option key={model} value={model}>
                       {model}
                     </option>
@@ -1006,6 +1617,11 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
                       onClick={() => {
                         setPreview(item.preview);
                         setActiveStage('preview');
+                        setPreviewTab('diagram');
+                        simEngineRef.current = null;
+                        setSimActive(false);
+                        setSimSnapshot(null);
+                        setStageNotice(null);
                       }}
                       className="w-full rounded border border-[#28313E] bg-[#13171F] p-2 text-left hover:border-blue-500"
                     >
@@ -1436,6 +2052,35 @@ export const AIGeneratorPage: React.FC<AIGeneratorPageProps> = ({ onImportIntoEd
             </div>
           </aside>
         </div>
+      )}
+
+      {exportModalOpen && preview && (
+        <UnifiedExportModal
+          project={preview.project}
+          documentVersion={preview.project.schemaVersion || '2.0.0'}
+          svgElement={previewSvgRef.current}
+          onClose={() => setExportModalOpen(false)}
+          onApplyConvertedProject={(convertedProj, summary) => {
+            setPreview((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    project: convertedProj,
+                    manufacturer: convertedProj.manufacturer,
+                    plcModel: convertedProj.plcModel,
+                    mitsubishiILText: undefined,
+                    mitsubishiIR: undefined,
+                    mitsubishiValidation: undefined,
+                    compatibilityReport: undefined,
+                  }
+                : null
+            );
+            simEngineRef.current = null;
+            setSimActive(false);
+            setSimSnapshot(null);
+            setStageNotice(summary);
+          }}
+        />
       )}
     </main>
   );

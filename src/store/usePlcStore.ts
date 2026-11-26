@@ -115,8 +115,8 @@ function persistProjects(projects: PLCProject[], changedProject?: PLCProject): s
     } catch (err) {
       storageErr =
         err instanceof Error
-          ? `Browser storage limit reached (${err.message}). Export your project JSON or delete older snapshots.`
-          : 'Browser storage limit reached. Export your project JSON safely.';
+          ? `Browser storage limit reached (${err.message}). Export a project backup or delete older snapshots.`
+          : 'Browser storage limit reached. Export a project backup safely.';
     }
   }
   if (changedProject) {

@@ -51,15 +51,16 @@ export function createPhase9ImportExportRouter(): express.Router {
   });
 
   router.post('/export', (req, res) => {
-    const { project, format } = (req.body ?? {}) as {
+    const { project, format, targetSelection } = (req.body ?? {}) as {
       project?: PLCProject;
       format?: ProjectFormatId;
+      targetSelection?: import('../../../../packages/plc-import-export/src/index.ts').TargetExportSelection;
     };
     if (!project || !Array.isArray(project.programs) || !format) {
       res.status(400).json({ error: 'Provide a valid universal PLCProject and target format.' });
       return;
     }
-    const report = exportProjectFile({ project, format });
+    const report = exportProjectFile({ project, format, targetSelection });
     res.status(report.ok ? 200 : 422).json({ report });
   });
 

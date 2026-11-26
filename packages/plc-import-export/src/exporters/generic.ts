@@ -3,7 +3,11 @@ import { manufacturerRegistry } from '../../../../manufacturers/core/index.ts';
 import { serializeProjectToPLCopenXml } from '../serializers/plcopenXml.ts';
 
 function csvEscape(val: string | undefined): string {
-  const s = (val ?? '').replace(/\r?\n/g, ' ');
+  let s = (val ?? '').replace(/\r?\n/g, ' ');
+  // Neutralize CSV / spreadsheet formula injection (=, +, -, @, leading tab)
+  if (/^[=+\-@\t]/.test(s)) {
+    s = `'${s}`;
+  }
   if (s.includes(',') || s.includes('"')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -21,6 +25,7 @@ function htmlEscape(raw: string): string {
 
 export function sanitizeBaseFileName(name: string): string {
   const clean = name
+    .replace(/\.\./g, '_')
     .trim()
     .replace(/[^a-zA-Z0-9_-]+/g, '_')
     .replace(/^_+|_+$/g, '');

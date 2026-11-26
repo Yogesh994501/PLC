@@ -193,21 +193,82 @@ function workspaceElementToUniversal(
   });
 }
 
-function flattenSeriesBranch(nodes: LadderSeriesNode[]): LadderElement[] {
-  const result: LadderElement[] = [];
+interface PendingBridgeBranch {
+  splitAnchorMainIndex: number; // -1 means leftRail
+  mergeAnchorMainIndex: number; // index in mainEls right after parallel group
+  branchEls: UniversalLadderElement[];
+  nestedSplitAnchorId?: string;
+  nestedMergeAnchorId?: string;
+}
+
+function collectSeriesIntoUniversal(
+  nodes: LadderSeriesNode[],
+  manufacturer: ManufacturerIdentifier,
+  mainEls: UniversalLadderElement[],
+  pendingBranches: PendingBridgeBranch[],
+  insideBranch = false,
+  branchTargetList?: UniversalLadderElement[]
+): void {
   for (const node of nodes) {
     if (node.nodeType === 'element') {
-      result.push(node.element);
-    } else if (node.branches[0]) {
-      result.push(...flattenSeriesBranch(node.branches[0]));
+      const u = workspaceElementToUniversal(node.element, manufacturer);
+      if (insideBranch && branchTargetList) {
+        branchTargetList.push(u);
+      } else {
+        mainEls.push(u);
+      }
+      continue;
+    }
+
+    // Nested parallel block
+    if (insideBranch && branchTargetList) {
+      // Preserve secondary branches sequentially within parent branch or attach onto main anchored at branch
+      const splitBeforeId = branchTargetList[branchTargetList.length - 1]?.id;
+      const firstNested: UniversalLadderElement[] = [];
+      if (node.branches[0]) {
+        collectSeriesIntoUniversal(node.branches[0], manufacturer, mainEls, pendingBranches, true, firstNested);
+      }
+      branchTargetList.push(...firstNested);
+      const mergeAfterId = firstNested[firstNested.length - 1]?.id;
+      for (let b = 1; b < node.branches.length; b += 1) {
+        const subEls: UniversalLadderElement[] = [];
+        collectSeriesIntoUniversal(node.branches[b], manufacturer, mainEls, pendingBranches, true, subEls);
+        if (subEls.length > 0) {
+          pendingBranches.push({
+            splitAnchorMainIndex: -99,
+            mergeAnchorMainIndex: -99,
+            nestedSplitAnchorId: splitBeforeId ? `node_${splitBeforeId}` : undefined,
+            nestedMergeAnchorId: mergeAfterId ? `node_${mergeAfterId}` : undefined,
+            branchEls: subEls,
+          });
+        }
+      }
+      continue;
+    }
+
+    const splitAnchorMainIndex = mainEls.length - 1;
+    if (node.branches[0]) {
+      collectSeriesIntoUniversal(node.branches[0], manufacturer, mainEls, pendingBranches, false);
+    }
+    const mergeAnchorMainIndex = mainEls.length;
+
+    for (let b = 1; b < node.branches.length; b += 1) {
+      const branchEls: UniversalLadderElement[] = [];
+      collectSeriesIntoUniversal(node.branches[b], manufacturer, mainEls, pendingBranches, true, branchEls);
+      if (branchEls.length > 0) {
+        pendingBranches.push({
+          splitAnchorMainIndex,
+          mergeAnchorMainIndex,
+          branchEls,
+        });
+      }
     }
   }
-  return result;
 }
 
 /**
  * Converts a Workspace AST PLCProject (`src/core/types.ts`) into a Phase 2 Universal PLCProject
- * (`packages/shared-types/src/index.ts`) so Phase 5/7/8/9 packages inspect or export it safely.
+ * (`packages/shared-types/src/index.ts`) cleanly preserving parallel spans, nested paths, and symbols.
  */
 export function workspaceProjectToUniversalProject(
   project: WorkspacePLCProject
@@ -219,27 +280,9 @@ export function workspaceProjectToUniversalProject(
     const universalNetworks = prog.networks.map((net, netIdx) => {
       const universalRungs: UniversalLadderRung[] = net.rungs.map((rung) => {
         const mainEls: UniversalLadderElement[] = [];
-        const pendingBranches: Array<{ anchorElId?: string; branchEls: UniversalLadderElement[] }> = [];
+        const pendingBranches: PendingBridgeBranch[] = [];
 
-        for (const node of rung.inputNodes) {
-          if (node.nodeType === 'element') {
-            mainEls.push(workspaceElementToUniversal(node.element, manufacturer));
-          } else {
-            const firstBranch = node.branches[0] ? flattenSeriesBranch(node.branches[0]) : [];
-            const mappedFirst = firstBranch.map((e) => workspaceElementToUniversal(e, manufacturer));
-            const anchorId = mappedFirst[0]?.id;
-            mainEls.push(...mappedFirst);
-
-            for (let b = 1; b < node.branches.length; b += 1) {
-              const branchEls = flattenSeriesBranch(node.branches[b]).map((e) =>
-                workspaceElementToUniversal(e, manufacturer)
-              );
-              if (branchEls.length > 0) {
-                pendingBranches.push({ anchorElId: anchorId, branchEls });
-              }
-            }
-          }
-        }
+        collectSeriesIntoUniversal(rung.inputNodes, manufacturer, mainEls, pendingBranches, false);
 
         const outputs = rung.outputs.map((out) => {
           const u = workspaceElementToUniversal(out, manufacturer);
@@ -265,24 +308,26 @@ export function workspaceProjectToUniversalProject(
 
         for (const pb of pendingBranches) {
           if (pb.branchEls.length === 0) continue;
-          const anchorNodeId = pb.anchorElId
-            ? `node_${pb.anchorElId}`
-            : built.connectivity.leftRailNodeId;
-          const anchorIdx = mainEls.findIndex((e) => e.id === pb.anchorElId);
-          const mergeNode =
-            anchorIdx >= 0 && anchorIdx + 1 < mainEls.length
-              ? `node_${mainEls[anchorIdx + 1].id}`
-              : built.connectivity.rightRailNodeId;
-          const splitFrom =
-            anchorIdx > 0
-              ? `node_${mainEls[anchorIdx - 1].id}`
-              : built.connectivity.leftRailNodeId;
+          const splitFromNodeId = pb.nestedSplitAnchorId
+            ? pb.nestedSplitAnchorId
+            : pb.splitAnchorMainIndex < 0
+              ? built.connectivity.leftRailNodeId
+              : `node_${mainEls[pb.splitAnchorMainIndex]?.id}`;
+          const mergeToNodeId = pb.nestedMergeAnchorId
+            ? built.connectivity.connections.find((c) => c.fromNodeId === pb.nestedMergeAnchorId)?.toNodeId ??
+              built.connectivity.rightRailNodeId
+            : pb.mergeAnchorMainIndex >= 0 && pb.mergeAnchorMainIndex < mainEls.length
+              ? `node_${mainEls[pb.mergeAnchorMainIndex].id}`
+              : outputs[0]
+                ? `node_${outputs[0].id}`
+                : built.connectivity.rightRailNodeId;
+
           const res = addParallelBranchToRung(built, {
-            splitFromNodeId: built.connectivity.nodes.some((n) => n.id === splitFrom)
-              ? splitFrom
-              : anchorNodeId,
-            mergeToNodeId: built.connectivity.nodes.some((n) => n.id === mergeNode)
-              ? mergeNode
+            splitFromNodeId: built.connectivity.nodes.some((n) => n.id === splitFromNodeId)
+              ? splitFromNodeId
+              : built.connectivity.leftRailNodeId,
+            mergeToNodeId: built.connectivity.nodes.some((n) => n.id === mergeToNodeId)
+              ? mergeToNodeId
               : built.connectivity.rightRailNodeId,
             branchElements: pb.branchEls,
           });
@@ -326,6 +371,10 @@ export function workspaceProjectToUniversalProject(
     plcModel: project.plcModel,
     firmwareVersion: project.firmware,
     programs: universalPrograms,
+    metadata: {
+      workspaceSymbols: project.symbols,
+      workspaceHistory: project.history,
+    },
     projectSettings: {
       educationalSafetyBanner:
         'EDUCATIONAL / DRAFT ENGINEERING ARTIFACT — Software logic and simulation never replace hardwired safety relays or certified safety PLCs.',
@@ -391,10 +440,7 @@ function universalElementToWorkspace(el: UniversalLadderElement): LadderElement 
       : 'MOV';
 
   const srcA = el.operands[0]?.reference.address ?? 'K10';
-  const srcB =
-    el.operands.length >= 3
-      ? el.operands[1]?.reference.address
-      : undefined;
+  const srcB = el.operands.length >= 3 ? el.operands[1]?.reference.address : undefined;
 
   return {
     id: el.id,
@@ -413,8 +459,127 @@ function universalElementToWorkspace(el: UniversalLadderElement): LadderElement 
 }
 
 /**
+ * Reconstructs `LadderSeriesNode[]` from a Universal rung while preserving elements before/after
+ * localized parallel branches (avoiding flattening series-then-parallel into one giant block).
+ */
+function buildWorkspaceInputNodes(rung: UniversalLadderRung): LadderSeriesNode[] {
+  const byId = new Map(rung.elements.map((e) => [e.id, e]));
+  const mainIds = rung.mainPath.elementIds.filter((id) => byId.has(id));
+  if (mainIds.length === 0) return [];
+
+  if (rung.branches.length === 0) {
+    return mainIds.map((id) => ({
+      id: `node_${id}`,
+      nodeType: 'element',
+      element: universalElementToWorkspace(byId.get(id)!),
+    }));
+  }
+
+  // Determine exact mainIds [startIdx..endIdx] covered by each branch
+  interface BranchSpan {
+    startIdx: number;
+    endIdx: number;
+    elements: LadderSeriesNode[];
+  }
+  const spans: BranchSpan[] = [];
+  for (const br of rung.branches) {
+    const els = br.elementIds
+      .map((id) => byId.get(id))
+      .filter((e): e is UniversalLadderElement => Boolean(e))
+      .map((e) => ({
+        id: `node_${e.id}`,
+        nodeType: 'element' as const,
+        element: universalElementToWorkspace(e),
+      }));
+    if (els.length === 0) continue;
+
+    let startIdx = 0;
+    if (br.splitFromNodeId !== rung.connectivity.leftRailNodeId) {
+      const splitElId = br.splitFromNodeId.replace(/^node_/, '');
+      const idx = mainIds.indexOf(splitElId);
+      if (idx >= 0) startIdx = Math.min(mainIds.length - 1, idx + 1);
+    }
+
+    let endIdx = mainIds.length - 1;
+    const mergeElId = br.mergeToNodeId.replace(/^node_/, '');
+    const mergeIdx = mainIds.indexOf(mergeElId);
+    if (mergeIdx > startIdx) {
+      endIdx = mergeIdx - 1;
+    }
+
+    spans.push({ startIdx, endIdx, elements: els });
+  }
+
+  if (spans.length === 0) {
+    return mainIds.map((id) => ({
+      id: `node_${id}`,
+      nodeType: 'element',
+      element: universalElementToWorkspace(byId.get(id)!),
+    }));
+  }
+
+  // Group overlapping branch spans cleanly while keeping prefix/suffix series elements intact
+  spans.sort((a, b) => a.startIdx - b.startIdx || a.endIdx - b.endIdx);
+  const inputNodes: LadderSeriesNode[] = [];
+  let cursor = 0;
+
+  let i = 0;
+  while (i < spans.length) {
+    let groupStart = Math.max(cursor, spans[i].startIdx);
+    let groupEnd = Math.max(groupStart, spans[i].endIdx);
+    const groupBranches: LadderSeriesNode[][] = [];
+
+    // Emit flat series elements before groupStart
+    while (cursor < groupStart) {
+      const el = byId.get(mainIds[cursor])!;
+      inputNodes.push({
+        id: `node_${el.id}`,
+        nodeType: 'element',
+        element: universalElementToWorkspace(el),
+      });
+      cursor += 1;
+    }
+
+    while (i < spans.length && spans[i].startIdx <= groupEnd) {
+      groupEnd = Math.max(groupEnd, spans[i].endIdx);
+      groupBranches.push(spans[i].elements);
+      i += 1;
+    }
+
+    const primarySlice = mainIds.slice(groupStart, groupEnd + 1).map((id) => ({
+      id: `node_${id}`,
+      nodeType: 'element' as const,
+      element: universalElementToWorkspace(byId.get(id)!),
+    }));
+
+    if (primarySlice.length > 0 && groupBranches.length > 0) {
+      inputNodes.push({
+        id: `par_${rung.id}_${groupStart}`,
+        nodeType: 'parallel',
+        branches: [primarySlice, ...groupBranches],
+      });
+    } else {
+      inputNodes.push(...primarySlice);
+    }
+    cursor = groupEnd + 1;
+  }
+
+  while (cursor < mainIds.length) {
+    const el = byId.get(mainIds[cursor])!;
+    inputNodes.push({
+      id: `node_${el.id}`,
+      nodeType: 'element',
+      element: universalElementToWorkspace(el),
+    });
+    cursor += 1;
+  }
+
+  return inputNodes;
+}
+
+/**
  * Converts a Phase 2 Universal PLCProject (`packages/shared-types`) into a Workspace
- * `PLCProject` (`src/core/types.ts`) preserving rungs, parallel branches, and symbols.
+ * `PLCProject` (`src/core/types.ts`) preserving rungs, localized parallel branches, and symbols.
  */
 export function universalProjectToWorkspaceProject(
   project: UniversalPLCProject,
@@ -423,8 +588,16 @@ export function universalProjectToWorkspaceProject(
   const manufacturer = existingWorkspace?.manufacturer
     ? normalizeManufacturer(project.manufacturer, existingWorkspace.manufacturer)
     : normalizeManufacturer(project.manufacturer);
+
+  const restoredSymbols = Array.isArray(project.metadata?.workspaceSymbols)
+    ? (project.metadata.workspaceSymbols as DeviceSymbolEntry[])
+    : [];
+
   const symbolMap = new Map<string, DeviceSymbolEntry>(
-    (existingWorkspace?.symbols ?? []).map((sym) => [sym.address.toUpperCase(), sym])
+    [...(existingWorkspace?.symbols ?? []), ...restoredSymbols].map((sym) => [
+      sym.address.toUpperCase(),
+      sym,
+    ])
   );
 
   const programs = project.programs.map((prog) => ({
@@ -436,7 +609,6 @@ export function universalProjectToWorkspaceProject(
       name: net.name,
       description: net.description || '',
       rungs: net.rungs.map((rung, idx) => {
-        const byId = new Map(rung.elements.map((e) => [e.id, e]));
         for (const el of rung.elements) {
           const addr = el.device.address.trim().toUpperCase();
           if (addr && !symbolMap.has(addr)) {
@@ -462,53 +634,7 @@ export function universalProjectToWorkspaceProject(
           }
         }
 
-        const inputNodes: LadderSeriesNode[] = [];
-        const mainIds = rung.mainPath.elementIds;
-
-        if (rung.branches.length > 0 && mainIds.length > 0) {
-          const branchEls = rung.branches
-            .map((br) =>
-              br.elementIds
-                .map((id) => byId.get(id))
-                .filter((e): e is UniversalLadderElement => Boolean(e))
-                .map((e) => ({
-                  id: `node_${e.id}`,
-                  nodeType: 'element' as const,
-                  element: universalElementToWorkspace(e),
-                }))
-            )
-            .filter((b) => b.length > 0);
-
-          const primaryEls = mainIds
-            .map((id) => byId.get(id))
-            .filter((e): e is UniversalLadderElement => Boolean(e))
-            .map((e) => ({
-              id: `node_${e.id}`,
-              nodeType: 'element' as const,
-              element: universalElementToWorkspace(e),
-            }));
-
-          if (branchEls.length > 0 && primaryEls.length > 0) {
-            inputNodes.push({
-              id: `par_${rung.id}`,
-              nodeType: 'parallel',
-              branches: [primaryEls, ...branchEls],
-            });
-          } else {
-            inputNodes.push(...primaryEls);
-          }
-        } else {
-          for (const id of mainIds) {
-            const el = byId.get(id);
-            if (!el) continue;
-            inputNodes.push({
-              id: `node_${el.id}`,
-              nodeType: 'element',
-              element: universalElementToWorkspace(el),
-            });
-          }
-        }
-
+        const inputNodes = buildWorkspaceInputNodes(rung);
         const outputs: LadderElement[] = rung.outputInstructions.map((out) =>
           universalElementToWorkspace(out)
         );
@@ -525,38 +651,22 @@ export function universalProjectToWorkspaceProject(
     })),
   }));
 
-  const fallbackModel =
-    manufacturer === 'mitsubishi'
-      ? 'MELSEC iQ-F FX5U-32MR/ES'
-      : manufacturer === 'siemens'
-        ? 'SIMATIC S7-1200 CPU 1214C'
-        : project.plcModel || 'Universal Controller';
-
   return {
     id: project.id,
     name: project.name,
-    description: project.description || existingWorkspace?.description || '',
+    description: project.description || '',
     manufacturer,
-    plcModel: project.plcModel || fallbackModel,
-    firmware: project.firmwareVersion || existingWorkspace?.firmware || '1.0.0',
+    plcModel: project.plcModel || existingWorkspace?.plcModel || 'FX5U-32MR/ES',
+    firmware: project.firmwareVersion || existingWorkspace?.firmware || 'Ver. 1.210+',
     version: existingWorkspace?.version || '1.0.0',
     createdAt: existingWorkspace?.createdAt || project.createdAt,
-    updatedAt: project.updatedAt,
+    updatedAt: project.updatedAt || new Date().toISOString(),
     programs,
-    symbols: [...symbolMap.values()],
-    history: existingWorkspace?.history ?? [],
+    symbols: Array.from(symbolMap.values()),
+    history:
+      existingWorkspace?.history ??
+      (Array.isArray(project.metadata?.workspaceHistory)
+        ? (project.metadata.workspaceHistory as WorkspacePLCProject['history'])
+        : []),
   };
-}
-
-export function normalizeUniversalManufacturer(id?: string): ManufacturerIdentifier {
-  if (
-    id === 'mitsubishi' ||
-    id === 'siemens' ||
-    id === 'rockwell' ||
-    id === 'omron' ||
-    id === 'schneider'
-  ) {
-    return id;
-  }
-  return 'universal';
 }

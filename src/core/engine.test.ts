@@ -192,3 +192,113 @@ test('Multi-rung PLCopen XML round-trip and universal-bridge conversion preserve
     getActiveNetworkRungs(proj).length
   );
 });
+
+test('Universal bridge preserves series elements alongside localized parallel and nested branches', () => {
+  const proj = createPaintSprayFX5UProject();
+  const baseRung = getActiveNetworkRungs(proj)[0];
+  // Put explicit series element + parallel seal-in + trailing NC interlock + OUT coil in one rung
+  const branchedProj = {
+    ...proj,
+    programs: [
+      {
+        ...proj.programs[0],
+        networks: [
+          {
+            ...proj.programs[0].networks[0],
+            rungs: [
+              {
+                ...baseRung,
+                id: 'r_series_par',
+                number: 1,
+                title: 'Start Seal-In With Permissive And Overload',
+                inputNodes: [
+                  {
+                    id: 'n_perm',
+                    nodeType: 'element' as const,
+                    element: {
+                      id: 'el_perm',
+                      kind: 'contact' as const,
+                      contactType: 'NO' as const,
+                      address: 'X5',
+                      symbol: 'SYS_READY',
+                      comment: 'System Ready',
+                    },
+                  },
+                  {
+                    id: 'n_par',
+                    nodeType: 'parallel' as const,
+                    branches: [
+                      [
+                        {
+                          id: 'n_start',
+                          nodeType: 'element' as const,
+                          element: {
+                            id: 'el_start',
+                            kind: 'contact' as const,
+                            contactType: 'NO' as const,
+                            address: 'X0',
+                            symbol: 'START_PB',
+                            comment: 'Start',
+                          },
+                        },
+                      ],
+                      [
+                        {
+                          id: 'n_seal',
+                          nodeType: 'element' as const,
+                          element: {
+                            id: 'el_seal',
+                            kind: 'contact' as const,
+                            contactType: 'NO' as const,
+                            address: 'Y0',
+                            symbol: 'MOTOR_RUN',
+                            comment: 'Seal-In',
+                          },
+                        },
+                      ],
+                    ],
+                  },
+                  {
+                    id: 'n_stop',
+                    nodeType: 'element' as const,
+                    element: {
+                      id: 'el_stop',
+                      kind: 'contact' as const,
+                      contactType: 'NC' as const,
+                      address: 'X1',
+                      symbol: 'STOP_PB',
+                      comment: 'Stop',
+                    },
+                  },
+                ],
+                outputs: [
+                  {
+                    id: 'el_out',
+                    kind: 'coil' as const,
+                    coilType: 'OUT' as const,
+                    address: 'Y0',
+                    symbol: 'MOTOR_RUN',
+                    comment: 'Motor Output',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const universal = workspaceProjectToUniversalProject(branchedProj);
+  const uRung = universal.programs[0].networks[0].rungs[0];
+  assert.equal(uRung.branches.length, 1, 'Universal rung must preserve parallel seal-in branch alongside main path');
+  assert.equal(uRung.branches[0].splitFromNodeId, 'node_el_perm');
+  assert.equal(uRung.branches[0].mergeToNodeId, 'node_el_stop');
+
+  const roundTrip = universalProjectToWorkspaceProject(universal, branchedProj);
+  const rtRung = getActiveNetworkRungs(roundTrip)[0];
+  assert.equal(rtRung.inputNodes.length, 3, 'Must preserve series prefix + parallel group + series suffix');
+  assert.equal(rtRung.inputNodes[0].nodeType, 'element');
+  assert.equal(rtRung.inputNodes[1].nodeType, 'parallel');
+  assert.equal(rtRung.inputNodes[2].nodeType, 'element');
+});

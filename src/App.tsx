@@ -15,6 +15,7 @@ import { BottomEngineeringDock } from './components/BottomEngineeringDock';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
 import { ResizeHandle } from './components/ResizeHandle';
 import type { PLCProject } from './core/types';
+import { universalProjectToWorkspaceProject } from './core/universal-bridge';
 import type { PLCProject as UniversalPLCProject } from '../packages/shared-types/src/index';
 
 const AIAssistantDrawer = lazy(() =>
@@ -126,6 +127,7 @@ export default function App() {
     setExportModalOpen,
     clearStatusMessage,
     clearStorageWarning,
+    commitProjectChange,
     undo,
     redo,
     addRung,
@@ -969,6 +971,15 @@ export default function App() {
             project={activeProject}
             svgElement={svgRef.current}
             onClose={() => setExportModalOpen(false)}
+            onApplyConvertedProject={(universalProj, summary) => {
+              const converted = universalProjectToWorkspaceProject(universalProj, activeProject);
+              commitProjectChange(converted, summary);
+            }}
+            onImportProject={(universalProj, summary) => {
+              const converted = universalProjectToWorkspaceProject(universalProj);
+              importProject(converted, [summary]);
+              setExportModalOpen(false);
+            }}
           />
         </Suspense>
       )}

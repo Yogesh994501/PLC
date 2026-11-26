@@ -19,12 +19,28 @@ NEVER invent unsupported opcodes or claim compilation/verification in official v
 Use clean, consistent, conflict-free symbolic or IEC-compatible addresses (e.g., SYM_START, SYM_STOP, SYM_PUMP) and standard universal elements (NO, NC, POSITIVE_EDGE, NEGATIVE_EDGE contacts; NORMAL, SET, RESET coils; TON, CTU, CMP_EQ/CMP_GT/CMP_LT, MOV, ADD, SUB, MUL, DIV instructions).`;
 }
 
+function exampleAddressesForMfg(manufacturer: ManufacturerId) {
+  switch (manufacturer) {
+    case 'siemens':
+      return { in0: '%I0.0', in1: '%I0.1', out0: '%Q0.0', m0: '%M0.0', t0: 'TON_DB0', pt: 'T#5000ms', tb: '1ms', pv: '10', reg: '%MW0', zero: '0', cmp: 'CMP_EQ' };
+    case 'rockwell':
+      return { in0: 'Local:1:I.Data.0', in1: 'Local:1:I.Data.1', out0: 'Local:2:O.Data.0', m0: 'Sys_Run', t0: 'Tmr_Delay', pt: '5000', tb: '1ms', pv: '10', reg: 'Step_Reg', zero: '0', cmp: 'CMP_EQ' };
+    case 'omron':
+      return { in0: 'Start_PB', in1: 'Stop_PB', out0: 'Pump_Out', m0: 'Auto_Run', t0: 'Tmr_Delay', pt: 'T#5000ms', tb: '1ms', pv: '10', reg: 'D0', zero: '0', cmp: 'CMP_EQ' };
+    case 'schneider':
+      return { in0: '%IX0.0', in1: '%IX0.1', out0: '%QX0.0', m0: '%MX0.0', t0: 'Tmr_Delay', pt: 'T#5000ms', tb: '1ms', pv: '10', reg: '%MW0', zero: '0', cmp: 'CMP_EQ' };
+    default:
+      return { in0: 'X0', in1: 'X1', out0: 'Y0', m0: 'M0', t0: 'T0', pt: 'K50', tb: '100ms', pv: 'K10', reg: 'D0', zero: 'K0', cmp: 'AND<>' };
+  }
+}
+
 export function buildRequirementAnalysisPrompt(params: {
   requirement: string;
   manufacturer: ManufacturerId;
   plcModel: string;
   previousAnswers?: Array<{ questionId: string; question: string; answer: string }>;
 }): { systemInstruction: string; userPrompt: string } {
+  const ex = exampleAddressesForMfg(params.manufacturer);
   const systemInstruction = `You are a Principal Industrial Automation & PLC Control Systems Engineer working inside PLC GENIUS.
 Analyze the user's natural-language machine automation requirement into a strict JSON engineering specification.
 
@@ -34,18 +50,18 @@ MANDATORY ENGINEERING SAFETY & RELIABILITY RULES:
 1. NEVER invent physical wiring details or assume sensor polarity (active-high vs active-low) or stop pushbutton wiring (NC vs NO).
 2. NEVER assume safety circuit behavior. Ordinary PLC logic is NOT a certified safety function.
 3. Explicitly list ALL missing or ambiguous engineering facts in "missingInformation" and generate focused "clarificationQuestions" so the engineer can decide before ladder generation.
-4. All suggested I/O addresses are ILLUSTRATIVE PLACEHOLDERS ONLY ("illustrativeOnly": true). Never duplicate addresses.
+4. All suggested I/O addresses are ILLUSTRATIVE PLACEHOLDERS ONLY ("illustrativeOnly": true) matching ${params.manufacturer} addressing rules. Never duplicate addresses.
 5. Return ONLY valid JSON matching this exact structure:
 {
   "projectName": "string",
   "machineDescription": "string",
   "automationObjective": "string",
   "operatingSequence": ["step 1", "step 2"],
-  "inputs": [{ "id": "io_in_1", "symbol": "START_PB", "description": "string", "ioType": "INPUT", "deviceFamily": "INPUT", "dataType": "BOOL", "suggestedAddress": "X0", "illustrativeOnly": true, "polarityNote": "confirm wiring" }],
-  "outputs": [{ "id": "io_out_1", "symbol": "PUMP_OUT", "description": "string", "ioType": "OUTPUT", "deviceFamily": "OUTPUT", "dataType": "BOOL", "suggestedAddress": "Y0", "illustrativeOnly": true }],
-  "internalRelays": [{ "id": "io_m_1", "symbol": "AUTO_RUN", "description": "string", "ioType": "INTERNAL_RELAY", "deviceFamily": "INTERNAL_RELAY", "dataType": "BOOL", "suggestedAddress": "M0", "illustrativeOnly": true }],
-  "timers": [{ "symbol": "TMR_DELAY", "description": "string", "preset": "K50", "timeBase": "100ms" }],
-  "counters": [{ "symbol": "CNT_BATCH", "description": "string", "preset": "K10" }],
+  "inputs": [{ "id": "io_in_1", "symbol": "START_PB", "description": "string", "ioType": "INPUT", "deviceFamily": "INPUT", "dataType": "BOOL", "suggestedAddress": "${ex.in0}", "illustrativeOnly": true, "polarityNote": "confirm wiring" }],
+  "outputs": [{ "id": "io_out_1", "symbol": "PUMP_OUT", "description": "string", "ioType": "OUTPUT", "deviceFamily": "OUTPUT", "dataType": "BOOL", "suggestedAddress": "${ex.out0}", "illustrativeOnly": true }],
+  "internalRelays": [{ "id": "io_m_1", "symbol": "AUTO_RUN", "description": "string", "ioType": "INTERNAL_RELAY", "deviceFamily": "INTERNAL_RELAY", "dataType": "BOOL", "suggestedAddress": "${ex.m0}", "illustrativeOnly": true }],
+  "timers": [{ "symbol": "TMR_DELAY", "description": "string", "preset": "${ex.pt}", "timeBase": "${ex.tb}" }],
+  "counters": [{ "symbol": "CNT_BATCH", "description": "string", "preset": "${ex.pv}" }],
   "comparisons": ["string"],
   "arithmeticOperations": ["string"],
   "interlocks": ["string"],
@@ -87,19 +103,20 @@ export function buildLadderGenerationPrompt(params: {
   clarifications: Array<{ question: string; answer: string }>;
   analysis?: RequirementAnalysis;
 }): { systemInstruction: string; userPrompt: string } {
+  const ex = exampleAddressesForMfg(params.manufacturer);
   const systemInstruction = `You are a Principal PLC Ladder Logic Architect working inside PLC GENIUS.
 Generate a strictly structured, electrically valid PLC Ladder Blueprint JSON that compiles directly into the PLC GENIUS universal ladder data model.
 
 ${manufacturerContext(params.manufacturer, params.plcModel)}
 
 STRICT GENERATION RULES:
-1. USE ONLY the engineer-confirmed I/O addresses from the Confirmed I/O Table below (plus constants K/H and SM400/SM402 where genuinely needed). NEVER invent arbitrary extra physical I/O addresses.
+1. USE ONLY the engineer-confirmed I/O addresses from the Confirmed I/O Table below${params.manufacturer === 'mitsubishi' ? ' (plus constants K/H and SM400/SM402 where genuinely needed)' : ''}. NEVER invent arbitrary extra physical I/O addresses.
 2. NEVER assign the same output address to multiple NORMAL coils (avoid double-coil conflicts). Combine logic with parallel branches or use SET/RST pairs.
-3. NEVER write to read-only devices (X inputs or SM402).
-4. If DIV is used with a register divisor, ALWAYS include a comparison guard (AND<> divisor K0) on the same rung.
+3. NEVER write to read-only input devices or system status bits.
+4. If DIV is used with a register divisor, ALWAYS include a zero-divisor comparison guard on the same rung.
 5. Respect every clarification answer provided by the engineer (e.g., stop button polarity, sensor active-high/low, power recovery, auto/manual modes).
-6. For timers use opcode "TON" with targetAddress = timer address (e.g. "T0") and operands: [{ "name": "PT", "direction": "IN", "address": "K50", "dataType": "INT" }].
-7. For counters use opcode "CTU" with targetAddress = counter address (e.g. "C0") and operands: [{ "name": "PV", "direction": "IN", "address": "K10", "dataType": "INT" }].
+6. For timers use opcode "TON" with targetAddress = timer address (e.g. "${ex.t0}") and operands: [{ "name": "PT", "direction": "IN", "address": "${ex.pt}", "dataType": "INT" }].
+7. For counters use opcode "CTU" with targetAddress = counter address (e.g. "${params.manufacturer === 'mitsubishi' ? 'C0' : params.manufacturer === 'rockwell' ? 'Cnt_0' : 'CTU_DB0'}") and operands: [{ "name": "PV", "direction": "IN", "address": "${ex.pv}", "dataType": "INT" }].
 8. Return ONLY valid JSON matching this exact StructuredLadderBlueprint schema:
 {
   "projectName": "string",
@@ -121,19 +138,19 @@ STRICT GENERATION RULES:
           "kind": "parallel",
           "comment": "Seal-in branch",
           "branches": [
-            [{ "kind": "contact", "contactType": "NO", "address": "X0", "symbol": "START_PB", "comment": "Start" }],
-            [{ "kind": "contact", "contactType": "NO", "address": "Y0", "symbol": "PUMP_OUT", "comment": "Hold" }]
+            [{ "kind": "contact", "contactType": "NO", "address": "${ex.in0}", "symbol": "START_PB", "comment": "Start" }],
+            [{ "kind": "contact", "contactType": "NO", "address": "${ex.out0}", "symbol": "PUMP_OUT", "comment": "Hold" }]
           ]
         },
-        { "kind": "contact", "contactType": "NC", "address": "X1", "symbol": "STOP_PB", "comment": "Stop" }
+        { "kind": "contact", "contactType": "NC", "address": "${ex.in1}", "symbol": "STOP_PB", "comment": "Stop" }
       ],
       "outputs": [
-        { "kind": "coil", "coilType": "NORMAL", "address": "Y0", "symbol": "PUMP_OUT", "comment": "Pump motor" }
+        { "kind": "coil", "coilType": "NORMAL", "address": "${ex.out0}", "symbol": "PUMP_OUT", "comment": "Pump motor" }
       ]
     }
   ]
 }
-For inputSteps, each item's kind must be "contact", "compare" (with opcode like "LD>="/"AND<", leftAddress, rightAddress), or "parallel" (with branches array of contact/compare arrays).
+For inputSteps, each item's kind must be "contact", "compare" (with opcode like "${ex.cmp}", leftAddress, rightAddress), or "parallel" (with branches array of contact/compare arrays).
 For outputs, each item's kind must be "coil" (coilType: "NORMAL"|"SET"|"RESET"|"NEGATED") or "instruction" (category: "TIMER"|"COUNTER"|"COMPARE"|"ARITHMETIC"|"MOVE"|"SHIFT").`;
 
   const ioLines = params.ioTable

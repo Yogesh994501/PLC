@@ -15,18 +15,76 @@ export type ProjectFormatId =
   | 'mitsubishi_il'
   | 'mitsubishi_csv_io'
   | 'siemens_ap18'
+  | 'siemens_scl'
   | 'siemens_scl_awl'
   | 'rockwell_l5x'
   | 'rockwell_acd'
   | 'omron_smc2'
   | 'schneider_project'
+  | 'iec_st'
   | 'generic_csv_io'
   | 'generic_csv_symbols'
   | 'generic_html_doc'
   | 'generic_pdf_doc'
+  | 'ladder_svg'
+  | 'human_report'
+  | 'compat_json'
   | 'unknown';
 
 export type FormatCategory = 'NATIVE_VENDOR' | 'GENERIC_EXCHANGE' | 'DOCUMENTATION';
+
+export type ExportClassification =
+  | 'NATIVE_PROJECT'
+  | 'EXCHANGE_FORMAT'
+  | 'DOCUMENTATION'
+  | 'INTERNAL_BACKUP';
+
+export interface TargetExportSelection {
+  manufacturer: ManufacturerIdentifier;
+  familyId: string;
+  cpuModel: string;
+  firmwareVersion: string;
+  engineeringSoftware: string;
+}
+
+export interface ExportFormatOption {
+  formatId: ProjectFormatId;
+  classification: ExportClassification;
+  label: string;
+  fileExtension: string;
+  supported: boolean;
+  experimental?: boolean;
+  officialSoftwareTested: false;
+  description: string;
+  limitations: string[];
+}
+
+export interface UnifiedExportCompatibilityReport {
+  generatedAt: string;
+  projectName: string;
+  sourceManufacturer: ManufacturerIdentifier;
+  targetSelection: TargetExportSelection;
+  exportFormat: ProjectFormatId;
+  formatLabel: string;
+  formatClassification: ExportClassification;
+  verificationStatus:
+    | 'READY_FOR_EXCHANGE_EXPORT'
+    | 'WARNINGS_REQUIRE_REVIEW'
+    | 'BLOCKED_ERRORS'
+    | 'UNSUPPORTED_NATIVE_FORMAT';
+  canExport: boolean;
+  requiresConversionFirst: boolean;
+  officialSoftwareTested: false;
+  errorCount: number;
+  warningCount: number;
+  supportedInstructions: string[];
+  unsupportedInstructions: Array<{ rungNumber: number; opcode: string; reason: string }>;
+  errors: Array<{ code: string; message: string; rungNumber?: number; suggestion?: string }>;
+  warnings: Array<{ code: string; message: string; rungNumber?: number; suggestion?: string }>;
+  manualChangesRequired: string[];
+  vendorImportSteps: string[];
+  limitations: string[];
+}
 
 export interface FormatCapabilityDescriptor {
   id: ProjectFormatId;

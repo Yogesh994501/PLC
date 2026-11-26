@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
 import { SIMULATION_SCENARIOS } from '../../packages/plc-simulator/src/scenarios.ts';
+import { runLadderGenerationAgent, type AIProviderAdapter } from '../../services/api/app/ai/index.ts';
 
 const ROOT_DIR = process.cwd();
 const SCREENSHOT_DIR = path.join(
@@ -338,7 +339,7 @@ async function runDesktopJourneys(page: Page, baseUrl: string): Promise<void> {
   await page.locator('button[title="Export Ladder Diagram & PLC Code"]').click();
   const exportDialog = page.locator('[role="dialog"]');
   await expect(exportDialog).toBeVisible();
-  await exportDialog.locator('button', { hasText: /Conversion/i }).click();
+  await exportDialog.locator('[role="tab"]', { hasText: /Convert Manufacturer|Conversion/i }).click();
   await exportDialog.locator('#conv-target-mfg').selectOption('siemens');
   await expect(exportDialog).toContainText(/Mapping|COMPATIBILITY/i);
   await page.keyboard.press('Escape');
@@ -368,7 +369,7 @@ async function runDesktopJourneys(page: Page, baseUrl: string): Promise<void> {
     await fxModal.locator('input[type="text"]').first().fill('machine.gx3');
     await fxModal.locator('button:has-text("Inspect & Parse")').click();
     await expect(fxModal).toContainText(/gx3|unsupported|rejected/i);
-    await fxModal.locator('button[aria-label="Close FX5U Export Modal"]').click();
+    await fxModal.locator('button[data-testid="close-export-modal-btn"]').click();
   }
 
   // AI Generator fail-closed verification
@@ -394,6 +395,303 @@ async function runDesktopJourneys(page: Page, baseUrl: string): Promise<void> {
     0,
     `Unexpected console errors: ${unexpectedConsoleErrors.join(' | ')}`
   );
+}
+
+async function runDiagramFirstGenerationJourney(
+  baseUrl: string,
+  browser: Browser,
+  captureShots: boolean
+): Promise<void> {
+  const ctx = await browser.newContext({ acceptDownloads: true });
+  const page = await ctx.newPage();
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const mockProvider: AIProviderAdapter = {
+    id: 'gemini',
+    name: 'Google Gemini (Mocked E2E)',
+    defaultModel: 'gemini-4-hydrogen',
+    envVarName: 'GEMINI_API_KEY',
+    isConfigured: () => true,
+    describe: () => ({
+      id: 'gemini',
+      name: 'Google Gemini (Mocked E2E)',
+      defaultModel: 'gemini-4-hydrogen',
+      configured: true,
+      envVarName: 'GEMINI_API_KEY',
+      supportsStructuredJson: true,
+      supportsVoiceTranscription: true,
+      statusMessage: 'Ready',
+    }),
+    generateStructuredJson: async () => ({
+      providerId: 'gemini',
+      model: 'gemini-4-hydrogen',
+      latencyMs: 1,
+      text: JSON.stringify({
+        projectName: 'Motor_Start_Stop_FX5U',
+        description: 'Motor start/stop seal-in control on Mitsubishi FX5U',
+        programName: 'MAIN',
+        networkName: 'Motor_Control',
+        manufacturer: 'mitsubishi',
+        plcModel: 'FX5U-32MR/ES',
+        assumptions: ['Illustrative X0/X1 inputs and Y0 motor coil'],
+        safetyNotes: ['Hardwired E-Stop external to PLC'],
+        unsupportedRequestedFeatures: [],
+        rungs: [
+          {
+            rungNumber: 1,
+            label: 'Motor Seal-In Latch',
+            comment: 'Start X0 latches Y0; NC stop X1 opens circuit',
+            inputSteps: [
+              {
+                kind: 'parallel',
+                branches: [
+                  [{ kind: 'contact', contactType: 'NO', address: 'X0', symbol: 'START_PB' }],
+                  [{ kind: 'contact', contactType: 'NO', address: 'Y0', symbol: 'MOTOR_RUN' }],
+                ],
+              },
+              { kind: 'contact', contactType: 'NC', address: 'X1', symbol: 'STOP_PB' },
+            ],
+            outputs: [{ kind: 'coil', coilType: 'NORMAL', targetAddress: 'Y0', symbol: 'MOTOR_RUN' }],
+          },
+        ],
+      }),
+    }),
+  };
+
+  const motorPreview = await runLadderGenerationAgent(mockProvider, {
+    requirement: 'Motor start stop control with X0 start, X1 stop, and Y0 motor contactor with seal-in latch',
+    manufacturer: 'mitsubishi',
+    plcModel: 'FX5U-32MR/ES',
+    ioTable: [
+      {
+        id: 'io_start',
+        symbol: 'START_PB',
+        description: 'Motor Start Pushbutton (NO)',
+        ioType: 'INPUT',
+        deviceFamily: 'INPUT',
+        dataType: 'BOOL',
+        suggestedAddress: 'X0',
+        illustrativeOnly: true,
+      },
+      {
+        id: 'io_stop',
+        symbol: 'STOP_PB',
+        description: 'Motor Stop Pushbutton (NC)',
+        ioType: 'INPUT',
+        deviceFamily: 'INPUT',
+        dataType: 'BOOL',
+        suggestedAddress: 'X1',
+        illustrativeOnly: true,
+      },
+      {
+        id: 'io_motor',
+        symbol: 'MOTOR_RUN',
+        description: 'Main Motor Contactor',
+        ioType: 'OUTPUT',
+        deviceFamily: 'OUTPUT',
+        dataType: 'BOOL',
+        suggestedAddress: 'Y0',
+        illustrativeOnly: true,
+      },
+    ],
+    clarifications: [
+      {
+        questionId: 'q_stop',
+        question: 'Confirm STOP pushbutton wiring polarity',
+        answer: 'Normally Closed (NC) fail-safe on X1',
+        required: true,
+      },
+    ],
+  });
+
+  const downloadsTriggered: string[] = [];
+  page.on('download', (dl) => downloadsTriggered.push(dl.suggestedFilename()));
+
+  await page.route('**/api/v1/ai/providers', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        defaultProvider: 'gemini',
+        providers: [
+          {
+            id: 'gemini',
+            name: 'Google Gemini',
+            defaultModel: 'gemini-4-hydrogen',
+            configured: true,
+            envVarName: 'GEMINI_API_KEY',
+            supportsStructuredJson: true,
+            supportsVoiceTranscription: true,
+            statusMessage: 'Ready',
+          },
+        ],
+      }),
+    });
+  });
+
+  await page.route('**/api/v1/ai/analyze-requirement', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        analysis: {
+          projectName: 'Motor_Start_Stop_FX5U',
+          machineDescription: 'Three-wire motor starter with seal-in holding contact',
+          automationObjective: 'Start Y0 on X0 pulse, seal-in around X0, stop via X1 NC',
+          operatingSequence: ['Press X0 START -> Y0 energizes and latches', 'Press X1 STOP -> Y0 drops'],
+          inputs: motorPreview.ioTable.filter((i) => i.ioType === 'INPUT'),
+          outputs: motorPreview.ioTable.filter((i) => i.ioType === 'OUTPUT'),
+          internalRelays: [],
+          timers: [],
+          counters: [],
+          comparisons: [],
+          arithmeticOperations: [],
+          interlocks: ['Stop X1 NC in series'],
+          operatingModes: ['Manual Start/Stop'],
+          resetConditions: ['Stop X1'],
+          faultConditions: ['External overload relay'],
+          safetyConsiderations: ['Hardwired E-Stop mandatory'],
+          missingInformation: [],
+          assumptions: ['Illustrative X0/X1/Y0 mapping'],
+          clarificationQuestions: [
+            {
+              id: 'q_stop',
+              category: 'WIRING_POLARITY',
+              question: 'Confirm STOP pushbutton wiring polarity',
+              whyItMatters: 'Fail-safe stop semantics',
+              required: true,
+              suggestedOptions: ['Normally Closed (NC) on X1'],
+              answer: 'Normally Closed (NC) on X1',
+            },
+          ],
+          readyForGeneration: true,
+          educationalDisclaimer: 'Educational PLC logic — review before commissioning.',
+        },
+      }),
+    });
+  });
+
+  await page.route('**/api/v1/ai/generate-ladder', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(motorPreview),
+    });
+  });
+
+  try {
+    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+    await switchNavTab(page, 'AI Generator');
+
+    // 1-2. Enter Motor Start/Stop requirement & select Mitsubishi FX5U
+    await page.locator('#ai-manufacturer').selectOption('mitsubishi');
+    await page.locator('#ai-plc-model').selectOption('FX5U-32MR/ES');
+    await page
+      .getByTestId('ai-requirement-textarea')
+      .fill('Create a motor start/stop circuit with Start X0, Stop X1, and Motor contactor Y0 seal-in.');
+
+    // 3. Analyze & confirm I/O & generate diagram
+    await page.getByTestId('analyze-requirement-btn').click();
+    const confirmIoLabel = page.locator('label:has([data-testid="confirm-io-checkbox"])');
+    await expect(confirmIoLabel).toBeVisible();
+    await confirmIoLabel.click();
+    await page.getByTestId('generate-ladder-btn').click();
+
+    // 4. Verify diagram-first Stage 2 appears immediately with real SVG and ZERO auto-downloaded JSON
+    await expect(page.getByTestId('ai-generation-preview')).toBeVisible();
+    await expectSvgCanvasVisible(page);
+    assert.equal(downloadsTriggered.length, 0, 'Generation must NEVER auto-download a JSON file');
+
+    // Verify all 6 requested diagram-first actions
+    await expect(page.getByTestId('ai-edit-diagram-btn')).toBeVisible();
+    await expect(page.getByTestId('ai-validate-logic-btn')).toBeVisible();
+    await expect(page.getByTestId('ai-run-sim-btn')).toBeVisible();
+    await expect(page.getByTestId('ai-export-plc-btn')).toBeVisible();
+    await expect(page.getByTestId('ai-export-docs-btn')).toBeVisible();
+    await expect(page.getByTestId('ai-advanced-export-btn')).toBeVisible();
+
+    if (captureShots) {
+      fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'after_diagram_first_preview.png') });
+    }
+
+    // Validate Logic on Stage 2
+    await page.getByTestId('ai-validate-logic-btn').click();
+    await expect(page.getByTestId('ai-stage-notice')).toContainText(/Validation passed cleanly/i);
+
+    // Run Inline Simulator on Stage 2 (toggle X0 -> Y0 energizes!)
+    await page.getByTestId('ai-run-sim-btn').click();
+    await expect(page.getByTestId('ai-sim-strip')).toBeVisible();
+    await page.getByTestId('ai-sim-input-X0').click();
+    await expect(page.getByTestId('ai-sim-output-Y0')).toContainText('Y0: ON');
+    if (captureShots) {
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'after_diagram_first_sim.png') });
+    }
+
+    // 5-6. Click Edit Diagram -> Visual Ladder Editor opens with generated project
+    await page.getByTestId('ai-edit-diagram-btn').click();
+    await expect(page.getByTestId('ladder-editor-workspace')).toBeVisible();
+    await expect(page.getByTestId('ladder-editor-workspace')).toContainText('Motor_Start_Stop_FX5U');
+
+    // Edit contact (X0 -> X4 permissive/start) and add parallel branch (X2)
+    await page.locator('[data-testid="ladder-editor-workspace"] [aria-label^="Contact "][aria-label*="X0"]').first().click();
+    await page.locator('[data-testid="ladder-editor-workspace"] input[aria-label="Device Address"]').fill('X4');
+    await page.locator('[data-testid="ladder-editor-workspace"] button:has-text("Apply Property Changes")').click();
+    await expect(page.locator('[data-testid="ladder-editor-workspace"] [aria-label^="Contact "][aria-label*="X4"]').first()).toBeVisible();
+
+    await page.locator('[data-testid="ladder-editor-workspace"] button[aria-label="Add Branch"]').click();
+    await expect(page.getByTestId('branch-preview-bar')).toBeVisible();
+    await page.locator('[data-testid="branch-preview-bar"] input[aria-label="Preview Branch Address"]').fill('X2');
+    await page.locator('[data-testid="branch-preview-bar"] button:has-text("Confirm Branch")').click();
+
+    // 7-8. Re-run Simulator inside Editor on edited diagram
+    await page.getByLabel('Editor Layout Preset').selectOption('simulation');
+    await page.getByRole('button', { name: 'Single Scan' }).click();
+    await expect(page.getByTestId('editor-live-simulation-panel')).toBeVisible();
+
+    // 9-12. Open Export PLC Project -> GX Works3 FX5U -> verify honest .gx3 unavailable -> export FX5U IL
+    await page.locator('[data-testid="ladder-editor-workspace"] button[title*="FX5U Export" i]').click();
+    const modal = page.locator('[role="dialog"]');
+    await expect(modal).toBeVisible();
+    assert.equal(await modal.getByTestId('export-target-manufacturer').inputValue(), 'mitsubishi');
+    await expect(modal.getByTestId('native-format-mitsubishi_gx3')).toContainText(/UNSUPPORTED NATIVE BINARY/i);
+    if (captureShots) {
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'after_diagram_first_export_modal.png') });
+    }
+
+    // Confirm safety & download real FX5U IL artifact
+    await modal.locator('label:has([data-testid="export-safety-confirm-switch"])').click();
+    const downloadPromise = page.waitForEvent('download');
+    await modal.getByTestId('download-mitsubishi_il-btn').click();
+    const dl = await downloadPromise;
+    assert.ok(dl.suggestedFilename().endsWith('.fx5u.il.txt'), `Expected .fx5u.il.txt, got ${dl.suggestedFilename()}`);
+
+    // Verify Advanced / Internal Backup JSON still round-trips via Open & Import modal
+    await modal.locator('[role="tab"]', { hasText: /Advanced \/ Internal Backup/i }).click();
+    const dlBackupPromise = page.waitForEvent('download');
+    await modal.getByTestId('advanced-download-plcgenius_json').click();
+    const dlBackup = await dlBackupPromise;
+    assert.ok(dlBackup.suggestedFilename().endsWith('.plc.json'));
+    const backupStream = await dlBackup.createReadStream();
+    let backupText = '';
+    if (backupStream) {
+      for await (const chunk of backupStream) {
+        backupText += Buffer.from(chunk).toString('utf8');
+      }
+    }
+    assert.ok(backupText.includes('Motor_Start_Stop_FX5U'));
+    await modal.getByTestId('close-export-modal-btn').click();
+
+    // Re-open internal backup through Open & Import Project modal to verify persistence round-trip
+    await page.locator('[data-testid="ladder-editor-workspace"] button[title*="Open Saved Project" i]').click();
+    const openModal = page.locator('[role="dialog"]');
+    await expect(openModal).toBeVisible();
+    await openModal.locator('textarea[aria-label="Paste serialized PLC project JSON"]').fill(backupText);
+    await openModal.locator('button:has-text("Validate & Import Package")').click();
+    await expect(openModal).toBeHidden();
+  } finally {
+    await ctx.close();
+  }
 }
 
 async function runResponsiveSweep(page: Page, baseUrl: string, captureShots: boolean): Promise<void> {
@@ -521,6 +819,7 @@ async function main(): Promise<void> {
     await runDesktopJourneys(page, baseUrl);
     await runResponsiveSweep(page, baseUrl, captureShots);
     await ctx.close();
+    await runDiagramFirstGenerationJourney(baseUrl, browser, captureShots);
 
     // Secondary Microsoft Edge compatibility smoke verification when Edge channel is present
     try {

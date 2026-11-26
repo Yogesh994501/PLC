@@ -27,6 +27,11 @@ import {
   createInitialEditorState,
   editorReducer,
 } from '../../../../../packages/ladder-editor/src/store.ts';
+import { PLCSimulatorEngine } from '../../../../../packages/plc-simulator/src/index.ts';
+import {
+  evaluateExportCompatibility,
+  exportProjectFile,
+} from '../../../../../packages/plc-import-export/src/index.ts';
 import {
   applyTranscriptToRequirement,
   createVoiceTranscriptDraft,
@@ -844,5 +849,153 @@ describe('Phase 6 — AI-Powered PLC Ladder Generation Pipeline', () => {
     const blocked = limiter.check('active-ip', t0 + 5200);
     assert.equal(blocked.allowed, false);
     assert.ok(blocked.retryAfterSeconds >= 1);
+  });
+
+  it('22. end-to-end Motor Start/Stop FX5U pipeline: diagram model -> edit -> simulate -> honest compatibility & export', async () => {
+    const motorIO: ExtractedIOItem[] = [
+      {
+        id: 'io_start',
+        symbol: 'START_PB',
+        description: 'Motor Start Pushbutton (NO)',
+        ioType: 'INPUT',
+        deviceFamily: 'INPUT',
+        dataType: 'BOOL',
+        suggestedAddress: 'X0',
+        illustrativeOnly: true,
+      },
+      {
+        id: 'io_stop',
+        symbol: 'STOP_PB',
+        description: 'Motor Stop Pushbutton (NC)',
+        ioType: 'INPUT',
+        deviceFamily: 'INPUT',
+        dataType: 'BOOL',
+        suggestedAddress: 'X1',
+        illustrativeOnly: true,
+      },
+      {
+        id: 'io_motor',
+        symbol: 'MOTOR_RUN',
+        description: 'Main Motor Contactor',
+        ioType: 'OUTPUT',
+        deviceFamily: 'OUTPUT',
+        dataType: 'BOOL',
+        suggestedAddress: 'Y0',
+        illustrativeOnly: true,
+      },
+    ];
+
+    const provider = new MockAIProviderAdapter({
+      responder: () =>
+        JSON.stringify({
+          projectName: 'Motor_Start_Stop_FX5U',
+          description: 'Motor start/stop seal-in control on Mitsubishi FX5U',
+          programName: 'MAIN',
+          networkName: 'Motor_Control',
+          manufacturer: 'mitsubishi',
+          plcModel: 'FX5U-32MR/ES',
+          assumptions: ['Illustrative X0/X1 inputs and Y0 motor output'],
+          safetyNotes: ['Hardwired E-Stop external to PLC'],
+          unsupportedRequestedFeatures: [],
+          rungs: [
+            {
+              rungNumber: 1,
+              label: 'Motor Seal-In Latch',
+              comment: 'Start X0 latches Y0; NC stop X1 breaks latch',
+              inputSteps: [
+                {
+                  kind: 'parallel',
+                  branches: [
+                    [{ kind: 'contact', contactType: 'NO', address: 'X0', symbol: 'START_PB' }],
+                    [{ kind: 'contact', contactType: 'NO', address: 'Y0', symbol: 'MOTOR_RUN' }],
+                  ],
+                },
+                { kind: 'contact', contactType: 'NC', address: 'X1', symbol: 'STOP_PB' },
+              ],
+              outputs: [
+                { kind: 'coil', coilType: 'NORMAL', targetAddress: 'Y0', symbol: 'MOTOR_RUN' },
+              ],
+            },
+          ],
+        }),
+    });
+
+    // 1-4. Generate structured universal diagram (not raw JSON export)
+    const preview = await runLadderGenerationAgent(provider, {
+      requirement: 'Create a motor start/stop circuit with X0 start, X1 stop, and Y0 motor latch',
+      manufacturer: 'mitsubishi',
+      plcModel: 'FX5U-32MR/ES',
+      ioTable: motorIO,
+      clarifications: [
+        {
+          questionId: 'q_stop',
+          question: 'Confirm STOP polarity',
+          answer: 'Normally closed X1 stop',
+          required: true,
+        },
+      ],
+    });
+    assert.equal(preview.canImport, true);
+    assert.equal(preview.structuralValidation.valid, true);
+    assert.equal(preview.mitsubishiValidation?.valid, true);
+
+    // 5-6. Open in editor, insert an NC permissive contact, validate
+    let editorState = createInitialEditorState(preview.project);
+    const rungId = editorState.document.programs[0].networks[0].rungs[0].id;
+    const stopEl = editorState.document.programs[0].networks[0].rungs[0].elements.find(
+      (el) => el.device.address === 'X1'
+    )!;
+    editorState = editorReducer(editorState, {
+      type: 'SELECT_ELEMENT',
+      rungId,
+      elementId: stopEl.id,
+    });
+    editorState = editorReducer(editorState, {
+      type: 'INSERT_CATALOGUE_ITEM',
+      itemId: 'contact_nc',
+      rungId,
+      referenceElementId: stopEl.id,
+      position: 'before',
+      overrides: { address: 'X2', symbol: 'OVERLOAD_OK', comment: 'Thermal Overload Interlock' },
+    });
+
+    const revalidated = validateGeneratedProject(editorState.document, motorIO);
+    assert.equal(revalidated.structuralValidation.valid, true);
+    assert.equal(revalidated.mitsubishiValidation?.valid, true);
+
+    // 7. Run deterministic simulator against edited diagram (Start -> Seal-In -> Stop)
+    const sim = new PLCSimulatorEngine(editorState.document);
+    sim.start();
+    sim.togglePhysicalInput('X0');
+    let snap = sim.stepScan();
+    assert.equal(snap.memory.physicalOutputs['Y0'], true, 'Motor Y0 must energize when Start X0 closes');
+    sim.togglePhysicalInput('X0');
+    snap = sim.stepScan();
+    assert.equal(snap.memory.physicalOutputs['Y0'], true, 'Motor Y0 must stay latched via seal-in contact');
+    sim.togglePhysicalInput('X1');
+    snap = sim.stepScan();
+    assert.equal(snap.memory.physicalOutputs['Y0'], false, 'Motor Y0 must de-energize when Stop X1 opens');
+
+    // 8. Export compatibility verification & GX Works3 honesty
+    const fxTarget = {
+      manufacturer: 'mitsubishi' as const,
+      familyId: 'melsec-iq-f-fx5u',
+      cpuModel: 'FX5U-32MR/ES',
+      firmwareVersion: 'V1.280',
+      engineeringSoftware: 'GX Works3',
+    };
+    const gx3Compat = evaluateExportCompatibility(editorState.document, fxTarget, 'mitsubishi_gx3');
+    assert.equal(gx3Compat.canExport, false, 'Native .gx3 export must never fake compatibility');
+    assert.equal(gx3Compat.officialSoftwareTested, false);
+
+    const ilExport = exportProjectFile({
+      project: editorState.document,
+      format: 'mitsubishi_il',
+      targetSelection: fxTarget,
+    });
+    assert.equal(ilExport.ok, true);
+    assert.equal(ilExport.officialSoftwareTested, false);
+    assert.ok(ilExport.artifact?.fileName.endsWith('.fx5u.il.txt'));
+    assert.match(ilExport.artifact?.content ?? '', /\bOUT\s+Y0\b/);
   });
 });

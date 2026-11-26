@@ -248,18 +248,24 @@ export function validateUploadedFileSecurity(params: {
   if (isZip) {
     inspectZipBufferSafety(rawBytes, findings);
   } else if (rawBytes.byteLength > 0 && rawBytes.byteLength <= maxBytes) {
-    // Text payload inspection: check XXE / DTD entity expansion / embedded scripts
-    const text =
-      typeof params.content === 'string'
-        ? params.content
-        : new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+    // Text payload inspection (handle UTF-8 & UTF-16LE/BE BOM before XXE/script checks)
+    let text: string;
+    if (typeof params.content === 'string') {
+      text = params.content;
+    } else if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
+      text = new TextDecoder('utf-16le', { fatal: false }).decode(rawBytes);
+    } else if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
+      text = new TextDecoder('utf-16be', { fatal: false }).decode(rawBytes);
+    } else {
+      text = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+    }
 
-    if (/<!\s*DOCTYPE\b/i.test(text) || /<!\s*ENTITY\b/i.test(text)) {
+    if (/<!\s*(DOCTYPE|ENTITY|ELEMENT)\b/i.test(text) || /<\s*xi:include\b/i.test(text)) {
       findings.push({
         code: 'SEC-XML-XXE-BLOCKED',
         severity: 'error',
         message:
-          'XML file rejected: DOCTYPE / ENTITY declarations are prohibited to prevent XML external entity (XXE) and entity-expansion attacks.',
+          'XML file rejected: DOCTYPE, ENTITY, ELEMENT, or xi:include declarations are prohibited to prevent XML external entity (XXE) attacks.',
       });
     }
 
@@ -279,4 +285,16 @@ export function validateUploadedFileSecurity(params: {
     byteLength: rawBytes.byteLength,
     findings,
   };
+}
+
+/**
+ * Strips any potentially dangerous active content (<script>, foreignObject scripts,
+ * inline on* handlers, javascript: URIs) before writing downloadable SVG schematics.
+ */
+export function sanitizeSvgForExport(rawSvg: string): string {
+  return (rawSvg || '')
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/javascript\s*:/gi, '');
 }

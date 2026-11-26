@@ -250,8 +250,8 @@ export const rockwellAdapter: UniversalManufacturerAdapter = {
     compilationPreview: 'PARTIAL',
     rendererConvention: 'PARTIAL',
     simulation: 'PARTIAL',
-    importSupport: 'UNSUPPORTED',
-    exportSupport: 'UNSUPPORTED',
+    importSupport: 'PARTIAL',
+    exportSupport: 'PARTIAL',
     aiPromptConstraints: 'FULL',
     conversionSupport: 'PARTIAL',
   },
@@ -280,7 +280,8 @@ export const rockwellAdapter: UniversalManufacturerAdapter = {
     unsupportedNotes: ['Add-On Instructions (AOIs), Periodic/Event task preemption, and asynchronous I/O RPI timing are not simulated.'],
   },
   unsupportedFeatureWarnings: [
-    'Studio 5000 .ACD binary and .L5X XML export/import are not implemented yet.',
+    'Native binary Studio 5000 .ACD files cannot be emitted directly; export the documented Studio 5000 .L5X XML subset instead.',
+    'Exported .L5X XML has NOT been compiled inside official Studio 5000 Logix Designer — verify controller tags and module mappings on import.',
     'Mitsubishi fixed device notation (X0, Y0, M0, D0, K50) is rejected — use Logix 5000 tags.',
   ],
   documentationLinks: [
@@ -303,6 +304,7 @@ export const rockwellAdapter: UniversalManufacturerAdapter = {
   validateProject(project: PLCProject, options?: { cpuModel?: string }): ManufacturerValidationResult {
     const cpuModel = options?.cpuModel || project.plcModel || '5069-L306ER';
     const issues: ManufacturerValidationIssue[] = [];
+    const supportedOpcodes = new Set(ROCKWELL_INSTRUCTIONS.map((i) => i.universalOpcode.toUpperCase()));
     for (const program of project.programs) {
       for (const network of program.networks) {
         for (const rung of network.rungs) {
@@ -332,6 +334,37 @@ export const rockwellAdapter: UniversalManufacturerAdapter = {
                 deviceAddress: p.normalized,
                 suggestion: 'Use an output module tag (Local:2:O.Data.0) or controller BOOL tag.',
               });
+            }
+            if (el.kind === 'instruction') {
+              const opUpper = el.opcode.toUpperCase();
+              if (!supportedOpcodes.has(opUpper)) {
+                issues.push({
+                  errorCode: 'AB-INST-UNSUPPORTED',
+                  severity: 'warning',
+                  definiteFailure: false,
+                  message: `Rung ${rung.rungNumber}: Instruction "${el.opcode}" requires manual review in Studio 5000.`,
+                  rungId: rung.id,
+                  rungNumber: rung.rungNumber,
+                  elementId: el.id,
+                  deviceAddress: el.device.address,
+                });
+              }
+              for (const op of el.operands) {
+                const opParsed = parseRockwellTagAddress(op.reference.address);
+                if (!opParsed.valid) {
+                  issues.push({
+                    errorCode: opParsed.errorCode || 'AB-OP-INVALID',
+                    severity: 'error',
+                    definiteFailure: true,
+                    message: `Rung ${rung.rungNumber}: ${el.opcode} operand "${op.name}" (${op.reference.address}): ${opParsed.errorMessage}`,
+                    rungId: rung.id,
+                    rungNumber: rung.rungNumber,
+                    elementId: el.id,
+                    deviceAddress: op.reference.address,
+                    suggestion: opParsed.suggestion,
+                  });
+                }
+              }
             }
           }
         }

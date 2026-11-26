@@ -205,6 +205,14 @@ export interface GenerationPreviewResponse {
   mitsubishiIR?: MitsubishiProgramIR;
   mitsubishiILText?: string;
   compatibilityReport?: GXWorks3CompatibilityReport;
+  manufacturerValidationErrorCount?: number;
+  manufacturerValidationWarningCount?: number;
+  manufacturerValidationMessages?: Array<{
+    code: string;
+    severity: 'error' | 'warning' | 'info';
+    message: string;
+    suggestion?: string;
+  }>;
   canImport: boolean;
   blockingReasons: string[];
   educationalDisclaimer: string;
@@ -310,6 +318,40 @@ export interface AnalyzeRequirementRequest {
   previousAnswers?: Array<{ questionId: string; question: string; answer: string }>;
 }
 
+const VALID_MANUFACTURERS: ManufacturerId[] = [
+  'universal',
+  'mitsubishi',
+  'siemens',
+  'rockwell',
+  'omron',
+  'schneider',
+  'delta',
+  'ls-electric',
+  'keyence',
+  'panasonic',
+  'abb',
+  'beckhoff',
+  'phoenix-contact',
+  'wago',
+];
+
+function defaultPlcModelForManufacturer(mfg: ManufacturerId): string {
+  switch (mfg) {
+    case 'mitsubishi':
+      return 'FX5U-32MR/ES';
+    case 'siemens':
+      return 'CPU 1214C DC/DC/RLY';
+    case 'rockwell':
+      return '5069-L306ER';
+    case 'omron':
+      return 'NX1P2-9024DT';
+    case 'schneider':
+      return 'TM241CE24R';
+    default:
+      return 'Universal IEC 61131-3';
+  }
+}
+
 export function parseAnalyzeRequirementRequest(
   body: unknown
 ): SchemaParseResult<AnalyzeRequirementRequest> {
@@ -325,25 +367,14 @@ export function parseAnalyzeRequirementRequest(
     });
   }
   const manufacturerRaw = typeof body.manufacturer === 'string' ? body.manufacturer : 'mitsubishi';
-  const validMfgs: ManufacturerId[] = [
-    'universal',
-    'mitsubishi',
-    'siemens',
-    'rockwell',
-    'omron',
-    'schneider',
-    'delta',
-  ];
-  const manufacturer = validMfgs.includes(manufacturerRaw as ManufacturerId)
+  const manufacturer = VALID_MANUFACTURERS.includes(manufacturerRaw as ManufacturerId)
     ? (manufacturerRaw as ManufacturerId)
     : 'mitsubishi';
 
   const plcModel =
     typeof body.plcModel === 'string' && body.plcModel.trim()
       ? body.plcModel.trim().slice(0, 80)
-      : manufacturer === 'mitsubishi'
-        ? 'FX5U-32MR/ES'
-        : 'Universal IEC 61131-3';
+      : defaultPlcModelForManufacturer(manufacturer);
 
   const provider =
     body.provider === 'gemini' || body.provider === 'openai' || body.provider === 'groq'
@@ -411,16 +442,14 @@ export function parseGenerateLadderRequest(
   }
   const manufacturer: ManufacturerId =
     typeof body.manufacturer === 'string' &&
-    ['universal', 'mitsubishi', 'siemens', 'rockwell', 'omron', 'schneider', 'delta'].includes(
-      body.manufacturer
-    )
+    VALID_MANUFACTURERS.includes(body.manufacturer as ManufacturerId)
       ? (body.manufacturer as ManufacturerId)
       : 'mitsubishi';
 
   const plcModel =
     typeof body.plcModel === 'string' && body.plcModel.trim()
       ? body.plcModel.trim().slice(0, 80)
-      : 'FX5U-32MR/ES';
+      : defaultPlcModelForManufacturer(manufacturer);
 
   if (!Array.isArray(body.ioTable) || body.ioTable.length === 0) {
     errors.push({

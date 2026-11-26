@@ -30,7 +30,9 @@ import {
   formatMitsubishiInstructionList,
   parseFX5UDeviceAddress,
   validateFX5UProject,
+  type FX5UCpuModel,
 } from '../../../../../manufacturers/mitsubishi/index.ts';
+import { manufacturerRegistry } from '../../../../../manufacturers/core/index.ts';
 import { AIProviderError, type AIProviderAdapter } from '../providers/types.ts';
 import { buildLadderGenerationPrompt } from '../prompts/index.ts';
 import {
@@ -272,8 +274,14 @@ export function compileBlueprintRung(
               undefined,
               undefined,
               manufacturer,
-              opAddr.startsWith('K') ? 'CONSTANT' : 'DATA_REGISTER',
-              (safeStr(op.dataType) as UniversalDataType) || 'INT'
+              /^K-?\d+$/i.test(opAddr) ||
+                /^H[0-9A-F]+$/i.test(opAddr) ||
+                /^-?\d+(\.\d+)?$/.test(opAddr) ||
+                /^T#\d+(?:MS|S|M|H)$/i.test(opAddr)
+                ? 'CONSTANT'
+                : 'DATA_REGISTER',
+              (safeStr(op.dataType) as UniversalDataType) ||
+                (/^T#/i.test(opAddr) ? 'TIME' : 'INT')
             ),
           };
         });
@@ -383,13 +391,24 @@ export function validateGeneratedProject(
   const structuralValidation = validateUniversalProject(project);
   const ioIssues = ioTable ? validateIOAssignments(ioTable, project.manufacturer) : [];
 
+  const fx5uCpu = (project.plcModel || 'FX5U-32MR/ES') as FX5UCpuModel;
   const mitsubishiValidation =
-    project.manufacturer === 'mitsubishi' ? validateFX5UProject(project) : undefined;
+    project.manufacturer === 'mitsubishi' ? validateFX5UProject(project, fx5uCpu) : undefined;
   const mitsubishiIR =
-    project.manufacturer === 'mitsubishi' ? compileProjectToMitsubishiIR(project) : undefined;
+    project.manufacturer === 'mitsubishi' ? compileProjectToMitsubishiIR(project, undefined, fx5uCpu) : undefined;
   const mitsubishiILText = mitsubishiIR ? formatMitsubishiInstructionList(mitsubishiIR) : undefined;
   const compatibilityReport =
-    project.manufacturer === 'mitsubishi' ? buildGXWorks3CompatibilityReport(project) : undefined;
+    project.manufacturer === 'mitsubishi' ? buildGXWorks3CompatibilityReport(project, fx5uCpu) : undefined;
+
+  const mfgValidation =
+    project.manufacturer !== 'mitsubishi' && project.manufacturer !== 'universal'
+      ? manufacturerRegistry.validateForManufacturer(
+          project,
+          project.manufacturer,
+          project.plcModel,
+          project.firmwareVersion
+        )
+      : undefined;
 
   const blockingReasons: string[] = [];
   if (!structuralValidation.valid) {
@@ -411,6 +430,11 @@ export function validateGeneratedProject(
       `Detected ${mitsubishiValidation.unsupportedInstructions.length} unsupported FX5U instruction(s).`
     );
   }
+  if (mfgValidation && !mfgValidation.valid) {
+    blockingReasons.push(
+      `${project.manufacturer.toUpperCase()} (${mfgValidation.cpuModel}) validation found ${mfgValidation.errorCount} error(s).`
+    );
+  }
 
   return {
     structuralValidation,
@@ -419,6 +443,7 @@ export function validateGeneratedProject(
     mitsubishiIR,
     mitsubishiILText,
     compatibilityReport,
+    mfgValidation,
     canImport: blockingReasons.length === 0,
     blockingReasons,
   };
@@ -551,6 +576,14 @@ export async function runLadderGenerationAgent(
     mitsubishiIR: val.mitsubishiIR,
     mitsubishiILText: val.mitsubishiILText,
     compatibilityReport: val.compatibilityReport,
+    manufacturerValidationErrorCount: val.mfgValidation?.errorCount,
+    manufacturerValidationWarningCount: val.mfgValidation?.warningCount,
+    manufacturerValidationMessages: val.mfgValidation?.issues.map((iss) => ({
+      code: iss.errorCode,
+      severity: iss.severity,
+      message: iss.message,
+      suggestion: iss.suggestion,
+    })),
     canImport: combinedBlocking.length === 0,
     blockingReasons: combinedBlocking,
     educationalDisclaimer: MANDATORY_AI_SAFETY_DISCLAIMER,

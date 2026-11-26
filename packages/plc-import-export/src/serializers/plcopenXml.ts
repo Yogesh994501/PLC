@@ -9,11 +9,15 @@ function escapeXml(raw: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function toSafeIecVarName(raw: string): string {
+  const clean = (raw || 'VAR_0').trim().replace(/[^A-Za-z0-9_]/g, '_');
+  return /^[A-Za-z_]/.test(clean) ? clean : `V_${clean}`;
+}
+
 /**
- * Serializes a Phase 2 Universal PLCProject into clean, standards-structured
- * PLCopen XML (IEC 61131-10 / TC6 0201).
- * Explicitly notes in XML comments that the file is a generic standards exchange
- * export and has NOT been verified inside official vendor software.
+ * Serializes a Phase 2 Universal PLCProject into IEC 61131-10 / PLCopen XML (TC6 0201)
+ * with typed <localVars>, <position>, connectionPointIn linkage, and branch span metadata.
+ * Explicitly notes in XML comments that it has NOT been verified in official vendor software.
  */
 export function serializeProjectToPLCopenXml(project: PLCProject): string {
   const nowIso = new Date().toISOString();
@@ -35,31 +39,80 @@ export function serializeProjectToPLCopenXml(project: PLCProject): string {
     '    <pous>',
   ];
 
+  // Collect typed variables once for <interface><localVars>
+  const varsMap = new Map<string, { name: string; address: string; dataType: string; comment: string }>();
+  for (const p of project.programs) {
+    for (const n of p.networks) {
+      for (const r of n.rungs) {
+        for (const el of r.elements) {
+          const addr = (el.device.address || '').trim();
+          if (!addr || /^K-?\d+$/i.test(addr) || /^H[0-9A-F]+$/i.test(addr)) continue;
+          const varName = toSafeIecVarName(el.symbol || el.device.symbol || addr);
+          if (!varsMap.has(varName)) {
+            varsMap.set(varName, {
+              name: varName,
+              address: addr,
+              dataType: el.device.dataType || 'BOOL',
+              comment: el.comment || el.device.description || '',
+            });
+          }
+        }
+      }
+    }
+  }
+
   for (const program of project.programs) {
     lines.push(`      <pou name="${escapeXml(program.name)}" pouType="program">`);
-    lines.push('        <interface />');
+    lines.push('        <interface>');
+    lines.push('          <localVars>');
+    for (const v of varsMap.values()) {
+      lines.push(
+        `            <variable name="${escapeXml(v.name)}" address="${escapeXml(v.address)}"><type><${escapeXml(v.dataType)} /></type><documentation><xhtml xmlns="http://www.w3.org/1999/xhtml">${escapeXml(v.comment)}</xhtml></documentation></variable>`
+      );
+    }
+    lines.push('          </localVars>');
+    lines.push('        </interface>');
     lines.push('        <body>');
     lines.push('          <LD>');
-    lines.push('            <leftPowerRail localId="1" width="10" height="400"><position x="0" y="0" /></leftPowerRail>');
+    lines.push('            <leftPowerRail localId="1" width="10" height="400"><position x="0" y="0" /><connectionPointOut formalParameter="none" /></leftPowerRail>');
 
     let localId = 10;
     for (const network of program.networks) {
       for (const rung of network.rungs) {
+        const yBase = 40 + (rung.rungNumber - 1) * 90;
         lines.push(
           `            <plcgeniusRung rungNumber="${rung.rungNumber}" label="${escapeXml(rung.label || `Rung ${rung.rungNumber}`)}" comment="${escapeXml(rung.comment || '')}">`
         );
 
-        const branchElIds = new Set<string>();
-        for (const br of rung.branches) {
-          for (const elId of br.elementIds) branchElIds.add(elId);
-        }
-
+        const mainIds = rung.mainPath.elementIds;
         const outIds = new Set(rung.outputInstructions.map((o) => o.id));
         const inputEls = rung.elements.filter((e) => !outIds.has(e.id));
 
+        const branchSpanByElId = new Map<string, { splitFromIndex: number; mergeToIndex: number }>();
+        for (const br of rung.branches) {
+          const splitElId = br.splitFromNodeId.replace(/^node_/, '');
+          const splitIdx =
+            br.splitFromNodeId === rung.connectivity.leftRailNodeId
+              ? -1
+              : mainIds.indexOf(splitElId);
+          const mergeElId = br.mergeToNodeId.replace(/^node_/, '');
+          const mergeIdx = mainIds.indexOf(mergeElId);
+          for (const elId of br.elementIds) {
+            branchSpanByElId.set(elId, {
+              splitFromIndex: splitIdx,
+              mergeToIndex: mergeIdx >= 0 ? mergeIdx : mainIds.length,
+            });
+          }
+        }
+
+        let xCursor = 60;
+        let prevLocalId = 1;
         for (const el of inputEls) {
           const id = localId++;
-          const isParallel = branchElIds.has(el.id);
+          const span = branchSpanByElId.get(el.id);
+          const isParallel = Boolean(span);
+          const refAttr = span ? ` splitFromIndex="${span.splitFromIndex}" mergeToIndex="${span.mergeToIndex}"` : '';
+
           if (el.kind === 'contact') {
             const negated = el.contactType === 'NC' ? 'true' : 'false';
             const edgeAttr =
@@ -68,15 +121,16 @@ export function serializeProjectToPLCopenXml(project: PLCProject): string {
                 : el.contactType === 'NEGATIVE_EDGE'
                   ? ' edge="falling"'
                   : '';
-            const branchAttr = isParallel ? ' branchRole="parallel"' : '';
+            const branchAttr = isParallel ? ` branchRole="parallel"${refAttr}` : '';
             const symAttr = el.symbol || el.device.symbol ? ` symbol="${escapeXml(el.symbol || el.device.symbol || '')}"` : '';
             lines.push(
-              `              <contact localId="${id}" negated="${negated}"${edgeAttr}${branchAttr}${symAttr}><variable>${escapeXml(el.device.address)}</variable></contact>`
+              `              <contact localId="${id}" negated="${negated}"${edgeAttr}${branchAttr}${symAttr}><position x="${xCursor}" y="${isParallel ? yBase + 36 : yBase}" /><connectionPointIn><connection refLocalId="${prevLocalId}" /></connectionPointIn><variable>${escapeXml(el.device.address)}</variable><connectionPointOut /></contact>`
             );
           } else if (el.kind === 'instruction') {
             lines.push(
-              `              <block localId="${id}" typeName="${escapeXml(el.opcode)}" instanceName="${escapeXml(el.device.address)}">`
+              `              <block localId="${id}" typeName="${escapeXml(el.opcode)}" instanceName="${escapeXml(el.device.address)}"${isParallel ? ` branchRole="parallel"${refAttr}` : ''}>`
             );
+            lines.push(`                <position x="${xCursor}" y="${yBase - 8}" />`);
             lines.push('                <inputVariables>');
             for (const op of el.operands) {
               lines.push(
@@ -85,6 +139,10 @@ export function serializeProjectToPLCopenXml(project: PLCProject): string {
             }
             lines.push('                </inputVariables>');
             lines.push('              </block>');
+          }
+          if (!isParallel) {
+            prevLocalId = id;
+            xCursor += 90;
           }
         }
 
@@ -100,12 +158,13 @@ export function serializeProjectToPLCopenXml(project: PLCProject): string {
                   : '';
             const symAttr = out.symbol || out.device.symbol ? ` symbol="${escapeXml(out.symbol || out.device.symbol || '')}"` : '';
             lines.push(
-              `              <coil localId="${id}" negated="${negated}"${storageAttr}${symAttr}><variable>${escapeXml(out.device.address)}</variable></coil>`
+              `              <coil localId="${id}" negated="${negated}"${storageAttr}${symAttr}><position x="640" y="${yBase}" /><connectionPointIn><connection refLocalId="${prevLocalId}" /></connectionPointIn><variable>${escapeXml(out.device.address)}</variable><connectionPointOut /></coil>`
             );
           } else if (out.kind === 'instruction') {
             lines.push(
               `              <block localId="${id}" typeName="${escapeXml(out.opcode)}" instanceName="${escapeXml(out.device.address)}">`
             );
+            lines.push(`                <position x="560" y="${yBase - 8}" />`);
             lines.push('                <inputVariables>');
             for (const op of out.operands) {
               lines.push(
@@ -121,7 +180,7 @@ export function serializeProjectToPLCopenXml(project: PLCProject): string {
       }
     }
 
-    lines.push('            <rightPowerRail localId="9999" width="10" height="400"><position x="900" y="0" /></rightPowerRail>');
+    lines.push('            <rightPowerRail localId="9999" width="10" height="400"><position x="900" y="0" /><connectionPointIn /></rightPowerRail>');
     lines.push('          </LD>');
     lines.push('        </body>');
     lines.push('      </pou>');

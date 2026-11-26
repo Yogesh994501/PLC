@@ -212,6 +212,23 @@ export async function runRequirementAnalysisAgent(
   );
 
   // Combine extracted I/O table (including timers & counters as editable device rows)
+  const defaultTimerAddr = (idx: number) =>
+    params.manufacturer === 'mitsubishi'
+      ? `T${idx}`
+      : params.manufacturer === 'rockwell'
+        ? `Tmr_${idx}`
+        : params.manufacturer === 'siemens'
+          ? `TON_DB${idx}`
+          : `SYM_T${idx}`;
+  const defaultCounterAddr = (idx: number) =>
+    params.manufacturer === 'mitsubishi'
+      ? `C${idx}`
+      : params.manufacturer === 'rockwell'
+        ? `Cnt_${idx}`
+        : params.manufacturer === 'siemens'
+          ? `CTU_DB${idx}`
+          : `SYM_C${idx}`;
+
   const timerRows: ExtractedIOItem[] = enforced.timers.map((t, idx) => ({
     id: `io_timer_${idx + 1}`,
     symbol: t.symbol,
@@ -219,7 +236,7 @@ export async function runRequirementAnalysisAgent(
     ioType: 'TIMER',
     deviceFamily: 'TIMER',
     dataType: 'TIME',
-    suggestedAddress: params.manufacturer === 'mitsubishi' ? `T${idx}` : `SYM_T${idx}`,
+    suggestedAddress: defaultTimerAddr(idx),
     illustrativeOnly: true,
   }));
 
@@ -230,7 +247,7 @@ export async function runRequirementAnalysisAgent(
     ioType: 'COUNTER',
     deviceFamily: 'COUNTER',
     dataType: 'INT',
-    suggestedAddress: params.manufacturer === 'mitsubishi' ? `C${idx}` : `SYM_C${idx}`,
+    suggestedAddress: defaultCounterAddr(idx),
     illustrativeOnly: true,
   }));
 

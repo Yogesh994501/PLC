@@ -90,6 +90,22 @@ export function detectProjectFormat(params: {
     };
   }
 
+  if (ext === '.project' || ext === '.xef') {
+    return {
+      format: 'schneider_project',
+      category: 'NATIVE_VENDOR',
+      manufacturer: 'schneider',
+      family: 'Modicon M241 / M251',
+      confidence: 'HIGH',
+      requiresManualSelection: false,
+      isBinaryArchive: true,
+      notes: [
+        'Detected Schneider EcoStruxure native project file (.project / .xef).',
+        'Proprietary EcoStruxure binary archives cannot be imported or exported directly; use PLCopen XML inside Machine Expert.',
+      ],
+    };
+  }
+
   // PLC GENIUS Universal JSON (or wrapped Phase 4 saved JSON)
   if (ext === '.json' || textSample.trimStart().startsWith('{')) {
     try {
@@ -164,11 +180,13 @@ export function detectProjectFormat(params: {
         ? 'siemens'
         : companyLower.includes('mitsubishi')
           ? 'mitsubishi'
-          : companyLower.includes('omron')
-            ? 'omron'
-            : companyLower.includes('schneider')
-              ? 'schneider'
-              : 'universal';
+          : companyLower.includes('rockwell')
+            ? 'rockwell'
+            : companyLower.includes('omron')
+              ? 'omron'
+              : companyLower.includes('schneider')
+                ? 'schneider'
+                : 'universal';
       return {
         format: 'plcopen_xml',
         category: 'GENERIC_EXCHANGE',

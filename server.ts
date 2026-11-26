@@ -391,11 +391,15 @@ async function startServer() {
   app.post('/api/audio/transcribe', legacyAiRateLimit, largeJsonParser);
   app.use('/api/v1/import-export/import', largeJsonParser);
   app.use('/api/v1/import-export/detect', largeJsonParser);
+  app.use('/api/v1/import-export/export', largeJsonParser);
+  app.use('/api/v1/import-export/conversion-report', largeJsonParser);
   app.use((req, res, next) => {
     if (
       (req.method === 'POST' && req.path === '/api/audio/transcribe') ||
       req.path === '/api/v1/import-export/import' ||
-      req.path === '/api/v1/import-export/detect'
+      req.path === '/api/v1/import-export/detect' ||
+      req.path === '/api/v1/import-export/export' ||
+      req.path === '/api/v1/import-export/conversion-report'
     ) {
       next();
       return;

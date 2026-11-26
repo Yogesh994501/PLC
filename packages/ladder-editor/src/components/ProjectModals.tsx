@@ -157,14 +157,15 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
   onImportProject,
 }) => {
   const [jsonInput, setJsonInput] = useState('');
-  const [pasteFileName, setPasteFileName] = useState('imported_project.plc.json');
+  const [pasteFileName, setPasteFileName] = useState('imported_project.plcopen.xml');
+  const [showInternalBackup, setShowInternalBackup] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SavedProjectRecord | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const openDialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(openDialogRef, true, onClose);
 
-  const handleImportPayload = (raw: string, fileName = pasteFileName || 'pasted.plc.json') => {
+  const handleImportPayload = (raw: string, fileName = pasteFileName || 'imported_project.plcopen.xml') => {
     setImportError(null);
     const security = validateUploadedFileSecurity({ fileName, content: raw });
     if (!security.safe) {
@@ -173,26 +174,27 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
       return;
     }
 
-    if (raw.trim().startsWith('{')) {
-      const result = importProjectFromJson(raw);
-      if (!result.ok || !result.project) {
-        setImportError(result.error ?? 'Could not import project JSON.');
-        return;
-      }
-      onImportProject(result.project, result.documentVersion, result.warnings);
+    const pkg = importProjectFile({ fileName, content: raw });
+    if (pkg.ok && pkg.project) {
+      onImportProject(pkg.project, '1.0.0', pkg.warnings);
       onClose();
       return;
     }
 
-    const pkg = importProjectFile({ fileName, content: raw });
-    if (!pkg.ok || !pkg.project) {
-      setImportError(
-        pkg.errors[0] ?? 'Could not import project package. Supported: .plc.json, .xml, .il/.txt, .l5x.'
-      );
+    if (raw.trim().startsWith('{')) {
+      const result = importProjectFromJson(raw);
+      if (result.ok && result.project) {
+        onImportProject(result.project, result.documentVersion, result.warnings);
+        onClose();
+        return;
+      }
+      setImportError(result.error ?? pkg.errors[0] ?? 'Could not import project backup.');
       return;
     }
-    onImportProject(pkg.project, '1.0.0', pkg.warnings);
-    onClose();
+
+    setImportError(
+      pkg.errors[0] ?? 'Could not import project package. Supported: .xml (PLCopen), .L5X (Rockwell), .il/.txt (FX5U IL), or .plc.json backup.'
+    );
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -235,7 +237,7 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
         <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#0B0F17] px-4 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]">
           <div className="flex items-center gap-2">
             <FolderOpen className="h-4 w-4 text-blue-400" />
-            <h2 className="text-sm font-semibold text-white">Saved Projects & JSON Storage</h2>
+            <h2 className="text-sm font-semibold text-white">Open &amp; Import PLC Project</h2>
           </div>
           <button
             type="button"
@@ -248,23 +250,35 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
-          {/* Export Active Project */}
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-[#141B26] p-3">
-            <div>
-              <div className="font-semibold text-white">Export Current Project to JSON</div>
-              <div className="mt-0.5 text-[11px] text-[#8F9BAE]">
-                {activeProject.name} · Schema v2.0.0 · Doc v{documentVersion}
-              </div>
-            </div>
-            <SpecularButton
-              variant="primary"
-              size="xs"
-              onClick={handleDownloadCurrent}
-              className="whitespace-nowrap font-semibold"
+          {/* Advanced Internal Backup Disclosure (relegated below project opening & exchange import) */}
+          <div className="rounded-lg border border-white/[0.08] bg-[#141B26] px-3 py-2.5">
+            <button
+              type="button"
+              onClick={() => setShowInternalBackup((prev) => !prev)}
+              className="flex w-full items-center justify-between text-left text-[11px] font-medium text-[#9AA6B8] hover:text-white"
             >
-              <Download className="h-3.5 w-3.5" />
-              Download JSON
-            </SpecularButton>
+              <span>Advanced: Internal Project Backup (.plc.json)</span>
+              <span>{showInternalBackup ? 'Hide' : 'Show'}</span>
+            </button>
+            {showInternalBackup && (
+              <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.08] pt-2.5">
+                <div>
+                  <div className="font-semibold text-white">Save Internal Project Backup File</div>
+                  <div className="mt-0.5 text-[11px] text-[#8F9BAE]">
+                    {activeProject.name} · v{documentVersion} (for reopening inside PLC GENIUS)
+                  </div>
+                </div>
+                <SpecularButton
+                  variant="surface"
+                  size="xs"
+                  onClick={handleDownloadCurrent}
+                  className="whitespace-nowrap font-semibold"
+                >
+                  <Download className="h-3.5 w-3.5 text-blue-400" />
+                  Save Backup (.plc.json)
+                </SpecularButton>
+              </div>
+            )}
           </div>
 
           {/* Locally Saved Projects */}

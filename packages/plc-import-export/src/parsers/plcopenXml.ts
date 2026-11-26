@@ -176,7 +176,11 @@ export function parsePLCopenXml(
 
       for (const section of rungSections) {
         const mainElements: UniversalLadderElement[] = [];
-        const branchElements: UniversalLadderElement[] = [];
+        const branchRecords: Array<{
+          element: UniversalLadderElement;
+          splitFromIndex: number;
+          mergeToIndex: number;
+        }> = [];
         const outputInstructions: Array<
           import('../../../shared-types/src/index.ts').UniversalCoilElement |
           import('../../../shared-types/src/index.ts').UniversalInstructionElement
@@ -190,6 +194,8 @@ export function parsePLCopenXml(
           const negated = readAttr(attrs, 'negated') === 'true';
           const edge = readAttr(attrs, 'edge');
           const branchRole = readAttr(attrs, 'branchRole');
+          const splitRaw = readAttr(attrs, 'splitFromIndex');
+          const mergeRaw = readAttr(attrs, 'mergeToIndex');
           const addr = readChildTagText(inner, 'variable') || 'X0';
           const symbol = readAttr(attrs, 'symbol') || addr;
           const contactType: UniversalContactVariant =
@@ -211,8 +217,15 @@ export function parsePLCopenXml(
               symbol,
             }),
           });
-          if (branchRole === 'parallel') branchElements.push(el);
-          else mainElements.push(el);
+          if (branchRole === 'parallel') {
+            branchRecords.push({
+              element: el,
+              splitFromIndex: splitRaw !== undefined ? Number(splitRaw) : -1,
+              mergeToIndex: mergeRaw !== undefined ? Number(mergeRaw) : 1,
+            });
+          } else {
+            mainElements.push(el);
+          }
         }
 
         // Parse <block> (Timers, Counters, Arithmetic, Compare, Move)
@@ -338,25 +351,42 @@ export function parsePLCopenXml(
         if (mainElements.length > 0 || outputInstructions.length > 0) {
           let rung = createRung({
             id: `xml_rung_${progIdx}_${rungCounter}`,
-            rungNumber: rungCounter,
+            rungNumber: rungCounter + 1,
             label: section.label,
             comment: section.comment,
             mainElements,
             outputInstructions,
           });
-          if (branchElements.length > 0 && mainElements.length > 0) {
-            const mergeTarget =
-              mainElements.length > 1
-                ? `node_${mainElements[1].id}`
-                : outputInstructions[0]
-                  ? `node_${outputInstructions[0].id}`
-                  : rung.connectivity.rightRailNodeId;
-            rung = addParallelBranchToRung(rung, {
-              splitFromNodeId: rung.connectivity.leftRailNodeId,
-              mergeToNodeId: mergeTarget,
-              branchElements,
-              comment: 'Imported parallel branch',
-            }).rung;
+          if (branchRecords.length > 0 && mainElements.length > 0) {
+            const grouped = new Map<string, { splitFromIndex: number; mergeToIndex: number; els: UniversalLadderElement[] }>();
+            for (const rec of branchRecords) {
+              const key = `${rec.splitFromIndex}:${rec.mergeToIndex}`;
+              const bucket = grouped.get(key) ?? {
+                splitFromIndex: rec.splitFromIndex,
+                mergeToIndex: rec.mergeToIndex,
+                els: [],
+              };
+              bucket.els.push(rec.element);
+              grouped.set(key, bucket);
+            }
+            for (const grp of grouped.values()) {
+              const splitNode =
+                grp.splitFromIndex >= 0 && mainElements[grp.splitFromIndex]
+                  ? `node_${mainElements[grp.splitFromIndex].id}`
+                  : rung.connectivity.leftRailNodeId;
+              const mergeNode =
+                grp.mergeToIndex >= 0 && grp.mergeToIndex < mainElements.length
+                  ? `node_${mainElements[grp.mergeToIndex].id}`
+                  : outputInstructions[0]
+                    ? `node_${outputInstructions[0].id}`
+                    : rung.connectivity.rightRailNodeId;
+              rung = addParallelBranchToRung(rung, {
+                splitFromNodeId: splitNode,
+                mergeToNodeId: mergeNode,
+                branchElements: grp.els,
+                comment: 'Imported parallel branch',
+              }).rung;
+            }
           }
           rungs.push(rung);
           rungCounter += 1;
