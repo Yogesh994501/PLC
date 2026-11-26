@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
-import { createServer as createViteServer, type ViteDevServer } from 'vite';
+import type { ViteDevServer } from 'vite';
 import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   DatabaseNotConfiguredError,
@@ -784,14 +784,39 @@ ${prompt.trim()}`;
     }
   });
 
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found', code: 'NOT_FOUND' });
+  });
+
   let vite: ViteDevServer | undefined;
   if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const distDir = fs.existsSync(path.resolve(__dirname, 'index.html'))
+      ? __dirname
+      : path.resolve(__dirname, 'dist');
+    const indexPath = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      throw new Error(`Production build missing: ${indexPath}. Run "npm run build" first.`);
+    }
+
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (normalized.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(indexPath);
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     vite = await createViteServer({
       server: {
         middlewareMode: true,
