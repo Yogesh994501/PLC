@@ -1,0 +1,9 @@
+{
+  "name": "@plc-genius/ladder-renderer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Universal, framework-agnostic React + SVG ladder diagram rendering engine for PLC GENIUS (Phase 3).",
+  "main": "src/index.ts",
+  "types": "src/index.ts"
+}

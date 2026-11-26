@@ -1,0 +1,6 @@
+{
+  "name": "PLC GENIUS",
+  "description": "Universal AI-powered PLC ladder diagram engineering platform. Describe industrial machines, edit structured ladder logic, validate against PLC models, simulate scan cycles, and export engineering artifacts.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

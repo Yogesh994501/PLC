@@ -1,0 +1,9 @@
+{
+  "name": "@plc-genius/ladder-editor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "description": "Interactive Universal PLC Ladder Diagram Editor (Phase 4) built on @plc-genius/ladder-core and @plc-genius/ladder-renderer"
+}

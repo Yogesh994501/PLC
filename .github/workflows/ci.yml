@@ -1,0 +1,68 @@
+name: PLC GENIUS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    name: Typecheck, Unit Tests, Build & E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: plc_genius
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps || npm ci
+
+      - name: TypeScript Strict Check
+        run: npm run lint
+
+      - name: Unit & Integration Tests
+        run: npm run test
+
+      - name: Push Drizzle Schema to PostgreSQL Service
+        env:
+          SQL_HOST: localhost
+          SQL_DB_NAME: plc_genius
+          SQL_ADMIN_USER: postgres
+          SQL_ADMIN_PASSWORD: ci_test_password
+          SQL_USER: postgres
+          SQL_PASSWORD: ci_test_password
+        run: npm run db:push
+
+      - name: Production Vite Build & Bundle Budget Check
+        run: npm run build
+
+      - name: Install Playwright Chromium Browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E Audit Suite
+        env:
+          CI: 'true'
+        run: npm run test:e2e
