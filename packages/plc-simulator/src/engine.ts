@@ -735,7 +735,19 @@ export class PLCSimulatorEngine {
       op === 'LD>' ||
       op === 'LD>=' ||
       op === 'LD<' ||
-      op === 'LD<='
+      op === 'LD<=' ||
+      op === 'AND=' ||
+      op === 'AND<>' ||
+      op === 'AND>' ||
+      op === 'AND>=' ||
+      op === 'AND<' ||
+      op === 'AND<=' ||
+      op === 'OR=' ||
+      op === 'OR<>' ||
+      op === 'OR>' ||
+      op === 'OR>=' ||
+      op === 'OR<' ||
+      op === 'OR<='
     );
   }
 
@@ -773,26 +785,38 @@ export class PLCSimulatorEngine {
       case 'CMP_EQ':
       case 'EQ':
       case 'LD=':
+      case 'AND=':
+      case 'OR=':
         return a === b;
       case 'CMP_NE':
       case 'NE':
       case 'LD<>':
+      case 'AND<>':
+      case 'OR<>':
         return a !== b;
       case 'CMP_GT':
       case 'GT':
       case 'LD>':
+      case 'AND>':
+      case 'OR>':
         return a > b;
       case 'CMP_GE':
       case 'GE':
       case 'LD>=':
+      case 'AND>=':
+      case 'OR>=':
         return a >= b;
       case 'CMP_LT':
       case 'LT':
       case 'LD<':
+      case 'AND<':
+      case 'OR<':
         return a < b;
       case 'CMP_LE':
       case 'LE':
       case 'LD<=':
+      case 'AND<=':
+      case 'OR<=':
         return a <= b;
       default:
         return false;
@@ -870,14 +894,82 @@ export class PLCSimulatorEngine {
       return;
     }
 
-    if (op === 'MOV') {
+    if (op === 'MOV' || op === 'DMOV') {
       const srcVal = this.readNumericOperand(el.operands[0]?.reference.address, this.memory);
       const dstAddr = normalizeDeviceAddress(el.operands[1]?.reference.address || el.device.address);
       if (srcVal === null) {
-        this.raiseFault('SIM-INVALID-OPERAND', `MOV source operand invalid in Rung ${rung.rungNumber}.`, rung, el);
+        this.raiseFault('SIM-INVALID-OPERAND', `${op} source operand invalid in Rung ${rung.rungNumber}.`, rung, el);
         return;
       }
-      this.writeRegister(dstAddr, srcVal, rung, el);
+      if (op === 'DMOV') {
+        const low16 = srcVal & 0xffff;
+        const high16 = (srcVal >> 16) & 0xffff;
+        this.writeRegister(dstAddr, low16 > 0x7fff ? low16 - 0x10000 : low16, rung, el);
+        const regMatch = /^([A-Z]+)(\d+)$/.exec(dstAddr);
+        if (regMatch) {
+          this.writeRegister(`${regMatch[1]}${Number(regMatch[2]) + 1}`, high16 > 0x7fff ? high16 - 0x10000 : high16, rung, el);
+        }
+      } else {
+        this.writeRegister(dstAddr, srcVal, rung, el);
+      }
+      return;
+    }
+
+    if (op === 'XCH') {
+      const aAddr = normalizeDeviceAddress(el.operands[0]?.reference.address || el.device.address);
+      const bAddr = normalizeDeviceAddress(el.operands[1]?.reference.address);
+      const valA = this.readNumericOperand(aAddr, this.memory) ?? 0;
+      const valB = this.readNumericOperand(bAddr, this.memory) ?? 0;
+      this.writeRegister(aAddr, valB, rung, el);
+      this.writeRegister(bAddr, valA, rung, el);
+      return;
+    }
+
+    if (op === 'FMOV' || op === 'BMOV') {
+      const srcAddr = normalizeDeviceAddress(el.operands[0]?.reference.address);
+      const dstAddr = normalizeDeviceAddress(el.operands[1]?.reference.address || el.device.address);
+      const count = this.readNumericOperand(el.operands[2]?.reference.address, this.memory) ?? 1;
+      const dstM = /^([A-Z]+)(\d+)$/.exec(dstAddr);
+      const srcM = /^([A-Z]+)(\d+)$/.exec(srcAddr);
+      if (dstM) {
+        for (let idx = 0; idx < Math.max(1, Math.min(32, count)); idx += 1) {
+          const val =
+            op === 'BMOV' && srcM
+              ? this.readNumericOperand(`${srcM[1]}${Number(srcM[2]) + idx}`, this.memory) ?? 0
+              : this.readNumericOperand(srcAddr, this.memory) ?? 0;
+          this.writeRegister(`${dstM[1]}${Number(dstM[2]) + idx}`, val, rung, el);
+        }
+      }
+      return;
+    }
+
+    if ((op === 'SFTL' || op === 'SFTR') && el.operands.length >= 4) {
+      const srcBit = this.readBit(el.operands[0]?.reference.address ?? '');
+      const dstBitAddr = normalizeDeviceAddress(el.operands[1]?.reference.address || el.device.address);
+      const dstM = /^([A-Z]+)(\d+)$/.exec(dstBitAddr);
+      if (dstM) {
+        const len = Math.max(1, Math.min(32, this.readNumericOperand(el.operands[2]?.reference.address, this.memory) ?? 1));
+        const shift = Math.max(1, Math.min(len, this.readNumericOperand(el.operands[3]?.reference.address, this.memory) ?? 1));
+        const prefix = dstM[1];
+        const baseIdx = Number(dstM[2]);
+        if (op === 'SFTL') {
+          for (let i = len - 1; i >= shift; i -= 1) {
+            const bitVal = this.readBit(`${prefix}${baseIdx + i - shift}`);
+            this.writeBit(`${prefix}${baseIdx + i}`, bitVal, 'INTERNAL');
+          }
+          for (let i = 0; i < shift; i += 1) {
+            this.writeBit(`${prefix}${baseIdx + i}`, srcBit, 'INTERNAL');
+          }
+        } else {
+          for (let i = 0; i < len - shift; i += 1) {
+            const bitVal = this.readBit(`${prefix}${baseIdx + i + shift}`);
+            this.writeBit(`${prefix}${baseIdx + i}`, bitVal, 'INTERNAL');
+          }
+          for (let i = len - shift; i < len; i += 1) {
+            this.writeBit(`${prefix}${baseIdx + i}`, srcBit, 'INTERNAL');
+          }
+        }
+      }
       return;
     }
 
@@ -928,6 +1020,11 @@ export class PLCSimulatorEngine {
           return;
         }
         this.writeRegister(dstAddr, Math.trunc(a / b), rung, el);
+        const divMatch = /^([DW])(\d+)$/i.exec(dstAddr.trim());
+        if (divMatch && this.project.manufacturer === 'mitsubishi') {
+          const nextReg = `${divMatch[1].toUpperCase()}${Number(divMatch[2]) + 1}`;
+          this.writeRegister(nextReg, a % b, rung, el);
+        }
         return;
       }
 

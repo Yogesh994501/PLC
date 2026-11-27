@@ -961,6 +961,7 @@ export const LadderEditorWorkspace: React.FC<LadderEditorWorkspaceProps> = ({
           <Fx5uExportModal
             project={state.document}
             documentVersion={state.documentVersion}
+            svgElement={(canvasHostRef.current?.querySelector('svg') as SVGSVGElement | null) ?? null}
             onClose={() => setFx5uExportOpen(false)}
             onImportProject={(project, summary) =>
               dispatch({

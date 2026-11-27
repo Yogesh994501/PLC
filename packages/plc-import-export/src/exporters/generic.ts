@@ -133,13 +133,17 @@ export function exportProjectToCsvSymbolTable(project: PLCProject): string {
   return rows.join('\n');
 }
 
-export function exportProjectToInstructionList(project: PLCProject): {
+export function exportProjectToInstructionList(
+  project: PLCProject,
+  options?: { cpuModel?: string }
+): {
   text: string;
   warnings: string[];
 } {
+  const cpuModel = options?.cpuModel || project.plcModel;
   const adapter = manufacturerRegistry.getAdapter(project.manufacturer);
   if (adapter?.compilePreview) {
-    const res = adapter.compilePreview(project, { cpuModel: project.plcModel });
+    const res = adapter.compilePreview(project, { cpuModel });
     const upperFmt = res.format.toUpperCase();
     const isStLike =
       /\b(ST|SCL)\b/.test(upperFmt) ||
@@ -153,7 +157,7 @@ export function exportProjectToInstructionList(project: PLCProject): {
     const header = [
       commentLine(`PLC GENIUS — ${res.format}`),
       commentLine(
-        `Project: ${project.name} | Target: ${project.manufacturer.toUpperCase()} ${project.plcModel}`
+        `Project: ${project.name} | Target: ${project.manufacturer.toUpperCase()} ${cpuModel}`
       ),
       commentLine(
         'HONESTY NOTICE: Reference engineering listing only — NOT verified in official vendor software.'

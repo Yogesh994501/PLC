@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ExportCompatibilityChecker,
+  ExportFormatRegistry,
+  ExportManager,
+  ExportReportGenerator,
+  MitsubishiFX5UExporter,
+  createFx5uExportVerificationProject,
   detectProjectFormat,
   evaluateExportCompatibility,
   exportProjectFile,
@@ -19,6 +25,12 @@ import {
   serializeProjectToRockwellL5X,
   validateUploadedFileSecurity,
 } from './index.ts';
+import {
+  createContact,
+  createDeviceReference,
+  createInstruction,
+} from '../../ladder-core/src/index.ts';
+import { PLCSimulatorEngine } from '../../plc-simulator/src/index.ts';
 import {
   applyApprovedConversion,
   manufacturerRegistry,
@@ -327,4 +339,185 @@ test('Security hardening: CSV formula injection, SVG script sanitization, .proje
     validateUploadedFileSecurity({ fileName: 'utf16.xml', content: utf16Bytes }).safe,
     false
   );
+});
+
+test('Phase 3-6 FX5U Export Architecture: 8-feature project compiles, simulates, and exports honest GX Works3 exchange artifacts', () => {
+  const proj = createFx5uExportVerificationProject();
+  assert.equal(proj.programs[0].networks.length, 2);
+  assert.equal(
+    proj.programs[0].networks.reduce((sum, n) => sum + n.rungs.length, 0),
+    7
+  );
+
+  // Simulator verification on the 8-feature fixture (start latch + move + math + guarded div)
+  const sim = new PLCSimulatorEngine(proj);
+  sim.start();
+  sim.setPhysicalInput('X0', true);
+  const snap = sim.stepScan(100);
+  assert.equal(snap.memory.physicalOutputs['Y0'], true, 'Seal-in coil Y0 must latch when X0 pressed');
+  assert.equal(snap.memory.registers['D0'], 100, 'MOV K100 -> D0');
+  assert.equal(snap.memory.registers['D6'], 105, 'ADD D0(100) + K5 -> D6(105)');
+  assert.equal(snap.memory.registers['D10'], 52, 'DIV D6(105) / K2 -> D10(52)');
+  assert.equal(snap.memory.registers['D11'], 1, 'DIV remainder -> D11(1)');
+
+  const manager = new ExportManager({
+    registry: new ExportFormatRegistry(),
+    checker: new ExportCompatibilityChecker(),
+    reporter: new ExportReportGenerator(),
+  });
+
+  const fxTarget = {
+    manufacturer: 'mitsubishi' as const,
+    familyId: 'melsec-iq-f-fx5u',
+    cpuModel: 'FX5U-32MR/ES',
+    firmwareVersion: 'V1.280',
+    engineeringSoftware: 'GX Works3',
+  };
+
+  // Preview telemetry accuracy
+  const preview = manager.previewExport(proj, fxTarget, 'gx3_iec61131_xml');
+  assert.equal(preview.summary.networkCount, 2);
+  assert.equal(preview.summary.rungCount, 7);
+  assert.equal(preview.summary.unsupportedInstructions.length, 0);
+  assert.ok(preview.summary.deviceCount >= 10);
+  assert.equal(preview.compatibility.canExport, true);
+
+  // 1. Native .gx3 archive must ALWAYS remain blocked
+  const nativeGx3 = manager.exportProject({
+    project: proj,
+    format: 'mitsubishi_gx3',
+    targetSelection: fxTarget,
+  });
+  assert.equal(nativeGx3.ok, false);
+  assert.equal(nativeGx3.artifact, undefined);
+
+  // 2. Strict IEC 61131-10 XML (.gx3.xml)
+  const xmlRes = manager.exportProject({
+    project: proj,
+    format: 'gx3_iec61131_xml',
+    targetSelection: fxTarget,
+  });
+  assert.equal(xmlRes.ok, true, `gx3_iec61131_xml failed: ${xmlRes.errors.join('; ')}`);
+  assert.equal(xmlRes.officialSoftwareTested, false);
+  assert.ok(xmlRes.artifact?.fileName.endsWith('.gx3.xml'));
+  const xml = xmlRes.artifact!.content;
+  assert.ok(xml.includes('<configurations>'));
+  assert.ok(xml.includes('<globalVars>'));
+  assert.ok(xml.includes('<externalVars>'));
+  assert.ok(xml.includes('TON_T0') && xml.includes('CTU_C0'));
+  assert.ok(!xml.includes('<plcgeniusRung'), 'Strict TC6 0201 XML must not place custom elements inside <LD>');
+
+  // Strict XML re-import round-trip
+  const xmlReimport = importProjectFile({ fileName: xmlRes.artifact!.fileName, content: xml });
+  assert.equal(xmlReimport.ok, true, `gx3.xml re-import failed: ${xmlReimport.errors.join('; ')}`);
+  assert.equal(xmlReimport.project?.manufacturer, 'mitsubishi');
+
+  // 3. UTF-16LE BOM Global Label CSV (.gx3.labels.csv) excluding SM* & constants
+  const projWithSm = structuredClone(proj);
+  projWithSm.programs[0].networks[0].rungs[0].elements.push(
+    createContact({
+      contactType: 'NO',
+      device: createDeviceReference({
+        manufacturer: 'mitsubishi',
+        deviceFamily: 'SPECIAL_RELAY',
+        address: 'SM400',
+        dataType: 'BOOL',
+        symbol: 'ALWAYS_ON',
+      }),
+    })
+  );
+  const csvRes = manager.exportProject({
+    project: projWithSm,
+    format: 'gx3_label_csv',
+    targetSelection: fxTarget,
+  });
+  assert.equal(csvRes.ok, true);
+  assert.ok(csvRes.artifact?.fileName.endsWith('.gx3.labels.csv'));
+  assert.ok(csvRes.artifact?.binaryBytes, 'Global Label CSV must provide UTF-16LE binaryBytes');
+  assert.equal(csvRes.artifact!.binaryBytes![0], 0xff);
+  assert.equal(csvRes.artifact!.binaryBytes![1], 0xfe);
+  assert.ok(!csvRes.artifact!.content.includes('"SM400"'), 'System relays SM* must be excluded from Global Label CSV');
+  assert.ok(csvRes.artifact!.content.includes('"X0"'));
+  assert.ok(csvRes.artifact!.content.includes('"D2"'));
+  assert.ok(csvRes.artifact!.content.includes('\t'));
+  assert.ok(csvRes.artifact!.content.includes('\r\n'));
+
+  const csvReimportAttempt = importProjectFile({
+    fileName: csvRes.artifact!.fileName,
+    content: csvRes.artifact!.binaryBytes!,
+  });
+  assert.equal(csvReimportAttempt.ok, false);
+  assert.ok(csvReimportAttempt.errors[0].includes('tags and comments only'));
+
+  // 4. Multi-network FX5U IL (.fx5u.il.txt) & ST reference (.fx5u.st.txt) & SVG
+  const ilRes = manager.exportProject({
+    project: proj,
+    format: 'mitsubishi_il',
+    targetSelection: fxTarget,
+  });
+  assert.equal(ilRes.ok, true);
+  assert.ok(ilRes.artifact!.content.includes('OUT T0'));
+  assert.ok(ilRes.artifact!.content.includes('LDP X3'));
+  assert.ok(ilRes.artifact!.content.includes('MOV K100 D0'));
+  assert.ok(ilRes.artifact!.content.includes('DMOV D0 D2'));
+  assert.ok(ilRes.artifact!.content.includes('DIV D6 K2 D10'));
+  assert.ok(ilRes.artifact!.content.includes('END'));
+
+  const stRes = manager.exportProject({
+    project: proj,
+    format: 'mitsubishi_st',
+    targetSelection: fxTarget,
+  });
+  assert.equal(stRes.ok, true);
+  assert.ok(stRes.artifact!.fileName.endsWith('.fx5u.st.txt'));
+  assert.ok(stRes.artifact!.content.includes('R_TRIG'));
+  assert.ok(stRes.artifact!.content.includes('TON'));
+
+  const svgRes = manager.exportProject({
+    project: proj,
+    format: 'ladder_svg',
+    targetSelection: fxTarget,
+  });
+  assert.equal(svgRes.ok, true);
+  assert.ok(svgRes.artifact!.content.includes('Motor_Control_Sequence'));
+  assert.ok(svgRes.artifact!.content.includes('Data_Math_Compare_Sequence'));
+  assert.ok(svgRes.artifact!.content.includes('</svg>'));
+
+  // 5. Unsupported FX5U instruction must explicitly block exchange export
+  const brokenProj = structuredClone(proj);
+  const badDev = createDeviceReference({
+    manufacturer: 'mitsubishi',
+    deviceFamily: 'DATA_REGISTER',
+    address: 'D0',
+    dataType: 'INT',
+  });
+  brokenProj.programs[0].networks[0].rungs[0].outputInstructions.push(
+    createInstruction({
+      id: 'bad_inst',
+      category: 'ARITHMETIC',
+      opcode: 'PID_EXOTIC',
+      device: badDev,
+      operands: [{ name: 's', direction: 'IN', reference: badDev }],
+    })
+  );
+  const blockedUnsupported = manager.exportProject({
+    project: brokenProj,
+    format: 'gx3_iec61131_xml',
+    targetSelection: fxTarget,
+  });
+  assert.equal(blockedUnsupported.ok, false);
+  assert.ok(
+    blockedUnsupported.errors.some((e) => e.includes('PID_EXOTIC') || e.includes('unsupported'))
+  );
+
+  // 6. Corrupted project structure fails cleanly instead of throwing
+  const corruptReport = manager.exportProject({
+    project: { id: 'bad', name: 'Bad', programs: null } as unknown as ReturnType<
+      typeof createFx5uExportVerificationProject
+    >,
+    format: 'gx3_iec61131_xml',
+    targetSelection: fxTarget,
+  });
+  assert.equal(corruptReport.ok, false);
+  assert.ok(corruptReport.errors.length >= 1);
 });

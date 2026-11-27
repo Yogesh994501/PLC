@@ -11,9 +11,11 @@ export type FormatCapabilityStatus =
 export type ProjectFormatId =
   | 'plcgenius_json'
   | 'plcopen_xml'
+  | 'gx3_iec61131_xml'
+  | 'gx3_label_csv'
   | 'mitsubishi_gx3'
   | 'mitsubishi_il'
-  | 'mitsubishi_csv_io'
+  | 'mitsubishi_st'
   | 'siemens_ap18'
   | 'siemens_scl'
   | 'siemens_scl_awl'
@@ -170,6 +172,42 @@ export interface ExportPipelineStep {
   detail: string;
 }
 
+export interface ExportPreviewSummary {
+  plcModel: string;
+  cpuType: string;
+  engineeringSoftware: string;
+  softwareVersion: string;
+  networkCount: number;
+  rungCount: number;
+  instructionCount: number;
+  deviceCount: number;
+  supportedInstructions: string[];
+  unsupportedInstructions: Array<{ rungNumber: number; opcode: string; reason: string }>;
+  compatibilityWarnings: Array<{ code: string; message: string; rungNumber?: number }>;
+  blockingErrors: Array<{ code: string; message: string; rungNumber?: number }>;
+  readyForExport: boolean;
+}
+
+export interface StructuredExportReport {
+  generatedAt: string;
+  projectName: string;
+  formatId: ProjectFormatId;
+  formatName: string;
+  classification: ExportClassification;
+  officialSoftwareTested: false;
+  targetSelection: TargetExportSelection;
+  preview: ExportPreviewSummary;
+  compatibility: UnifiedExportCompatibilityReport;
+  artifactSummary?: {
+    fileName: string;
+    mimeType: string;
+    byteLength: number;
+  };
+  warnings: string[];
+  errors: string[];
+  honestyNotice: string;
+}
+
 export interface ExportArtifact {
   fileName: string;
   mimeType: string;
@@ -190,6 +228,8 @@ export interface ExportReport {
   officialSoftwareTested: false;
   steps: ExportPipelineStep[];
   artifact?: ExportArtifact;
+  preview?: ExportPreviewSummary;
+  structuredReport?: StructuredExportReport;
   warnings: string[];
   errors: string[];
   honestyNotice: string;

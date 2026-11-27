@@ -310,10 +310,19 @@ function emitOutput(ctx: EmitContext, outLogic: OutputActivationLogic): void {
     return;
   }
 
-  const opList =
-    inst.operands.length > 0
-      ? inst.operands.map((o) => o.reference.address.trim().toUpperCase())
-      : [inst.device.address.trim().toUpperCase()];
+  let opList: string[] = [];
+  if (inst.operands.length > 0) {
+    opList = inst.operands.map((o) => o.reference.address.trim().toUpperCase());
+    if (
+      spec &&
+      opList.length < spec.operandCount &&
+      inst.device?.address?.trim()
+    ) {
+      opList.push(inst.device.address.trim().toUpperCase());
+    }
+  } else {
+    opList = [inst.device.address.trim().toUpperCase()];
+  }
 
   if (!spec) {
     ctx.warnings.push(
@@ -352,15 +361,53 @@ export function compileProjectToMitsubishiIR(
   targetNetwork?: LadderNetwork,
   cpuModel: FX5UCpuModel = 'FX5U-32MR/ES'
 ): MitsubishiProgramIR {
-  const program = project.programs[0];
-  const network = targetNetwork ?? program?.networks[0];
+  const firstProgram = project.programs?.[0];
+  const targets: Array<{ programId: string; programName: string; network: LadderNetwork }> = [];
+
+  if (targetNetwork) {
+    targets.push({
+      programId: firstProgram?.id ?? 'prog_main',
+      programName: firstProgram?.name ?? 'MAIN',
+      network: targetNetwork,
+    });
+  } else if (Array.isArray(project.programs)) {
+    const sortedPrograms = [...project.programs].sort(
+      (a, b) => (a.executionOrder ?? 0) - (b.executionOrder ?? 0)
+    );
+    for (const prog of sortedPrograms) {
+      const sortedNets = [...(prog.networks ?? [])].sort(
+        (a, b) => (a.executionOrder ?? 0) - (b.executionOrder ?? 0)
+      );
+      for (const net of sortedNets) {
+        targets.push({ programId: prog.id, programName: prog.name, network: net });
+      }
+    }
+  }
+
   const rungIRs: MitsubishiRungIR[] = [];
   const allSteps: MitsubishiILStep[] = [];
   const warnings: string[] = [];
+  const networkMeta: Array<{
+    programId: string;
+    programName: string;
+    networkId: string;
+    networkName: string;
+    rungCount: number;
+  }> = [];
   let stepCounter = 0;
 
-  if (network) {
-    for (const rung of network.rungs) {
+  for (const entry of targets) {
+    const { network, programId, programName } = entry;
+    const netRungs = Array.isArray(network.rungs) ? network.rungs : [];
+    networkMeta.push({
+      programId,
+      programName,
+      networkId: network.id,
+      networkName: network.name,
+      rungCount: netRungs.length,
+    });
+
+    for (const rung of netRungs) {
       const startStep = stepCounter;
       const rungSteps: MitsubishiILStep[] = [];
       const rungWarnings: string[] = [];
@@ -373,6 +420,9 @@ export function compileProjectToMitsubishiIR(
           label: rung.label,
           comment: rung.comment,
           enabled: false,
+          programName,
+          networkId: network.id,
+          networkName: network.name,
           startStep,
           steps: [],
           warnings: rungWarnings,
@@ -391,6 +441,9 @@ export function compileProjectToMitsubishiIR(
           label: rung.label,
           comment: rung.comment,
           enabled: true,
+          programName,
+          networkId: network.id,
+          networkName: network.name,
           startStep,
           steps: [],
           warnings: rungWarnings,
@@ -433,6 +486,9 @@ export function compileProjectToMitsubishiIR(
         label: rung.label,
         comment: rung.comment,
         enabled: true,
+        programName,
+        networkId: network.id,
+        networkName: network.name,
         startStep,
         steps: rungSteps,
         warnings: rungWarnings,
@@ -449,18 +505,21 @@ export function compileProjectToMitsubishiIR(
     operandText: '',
     description: 'End of main scan cycle — returns control to FX5U I/O refresh',
     sourceRungId: 'end',
-    sourceRungNumber: (network?.rungs.length ?? 0) + 1,
+    sourceRungNumber: rungIRs.length + 1,
   };
   allSteps.push(endStep);
   stepCounter += 1;
 
+  const firstNet = targets[0]?.network;
   return {
     manufacturer: 'mitsubishi',
     cpuModel,
     projectId: project.id,
     projectName: project.name,
-    programName: program?.name ?? 'MAIN',
-    networkName: network?.name ?? 'Main_Network',
+    programName: firstProgram?.name ?? 'MAIN',
+    networkName: firstNet?.name ?? 'Main_Network',
+    networkCount: Math.max(1, networkMeta.length),
+    networks: networkMeta,
     generatedAt: new Date().toISOString(),
     totalSteps: stepCounter,
     rungs: rungIRs,
@@ -477,7 +536,7 @@ export function formatMitsubishiInstructionList(ir: MitsubishiProgramIR): string
     `; =========================================================================`,
     `; PLC GENIUS — Mitsubishi MELSEC iQ-F FX5U Instruction List (Reference IL)`,
     `; Project : ${ir.projectName}`,
-    `; CPU     : ${ir.cpuModel}  |  Program: ${ir.programName} / ${ir.networkName}`,
+    `; CPU     : ${ir.cpuModel}  |  Program: ${ir.programName} / ${ir.networkName}${(ir.networkCount ?? 1) > 1 ? ` (+${(ir.networkCount ?? 1) - 1} more networks)` : ''}`,
     `; Notice  : Generated from structured Universal PLC Ladder Model.`,
     `;           NOT a native .gx3 file and NOT verified in official GX Works3.`,
     `; =========================================================================`,
@@ -485,6 +544,32 @@ export function formatMitsubishiInstructionList(ir: MitsubishiProgramIR): string
     `STEP  | MNEMONIC     | OPERANDS             | RUNG | DESCRIPTION`,
     `------+--------------+----------------------+------+--------------------------------------------`,
   ];
+
+  const multiNetwork = (ir.networks?.length ?? 0) > 1;
+  if (multiNetwork && ir.rungs.length > 0) {
+    const emittedNetworks = new Set<string>();
+    for (const r of ir.rungs) {
+      const key = `${r.programName ?? ir.programName}:${r.networkId ?? r.networkName ?? ''}`;
+      if (!emittedNetworks.has(key)) {
+        emittedNetworks.add(key);
+        lines.push(`; --- Program: ${r.programName ?? ir.programName} | Network: ${r.networkName ?? ir.networkName} ---`);
+      }
+      for (const step of r.steps) {
+        const stepCol = String(step.stepNumber).padStart(5, ' ');
+        const mnemCol = step.instruction.padEnd(12, ' ');
+        const opCol = step.operandText.padEnd(20, ' ');
+        const rungCol = `R${String(step.sourceRungNumber).padEnd(3, ' ')}`;
+        lines.push(`${stepCol} | ${mnemCol} | ${opCol} | ${rungCol} | ${step.description}`);
+      }
+    }
+    const endStep = ir.steps[ir.steps.length - 1];
+    if (endStep && endStep.sourceRungId === 'end') {
+      lines.push(
+        `${String(endStep.stepNumber).padStart(5, ' ')} | ${endStep.instruction.padEnd(12, ' ')} | ${endStep.operandText.padEnd(20, ' ')} | END  | ${endStep.description}`
+      );
+    }
+    return lines.join('\n');
+  }
 
   for (const step of ir.steps) {
     const stepCol = String(step.stepNumber).padStart(5, ' ');

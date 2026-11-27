@@ -15,7 +15,7 @@
     "lint": "tsc --noEmit",
     "db:generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
     "db:push": "drizzle-kit push --config=src/db/drizzle.config.ts",
-    "test": "tsx --test src/core/engine.test.ts src/store/workspaceLayout.test.ts src/db/repository.test.ts src/components/ui/micro-buttons.test.tsx packages/ladder-core/src/ladder-core.test.ts packages/ladder-renderer/src/ladder-renderer.test.tsx packages/ladder-editor/src/ladder-editor.test.tsx packages/plc-validation/src/plc-validation.test.ts packages/plc-simulator/src/plc-simulator.test.ts packages/plc-import-export/src/plc-import-export.test.ts manufacturers/mitsubishi/tests/fx5u.test.tsx services/api/app/ai/tests/ai-pipeline.test.tsx",
+    "test": "tsx --test src/core/engine.test.ts src/store/workspaceLayout.test.ts src/db/repository.test.ts src/components/ui/micro-buttons.test.tsx src/components/UnifiedExportModal.test.tsx packages/ladder-core/src/ladder-core.test.ts packages/ladder-renderer/src/ladder-renderer.test.tsx packages/ladder-editor/src/ladder-editor.test.tsx packages/plc-validation/src/plc-validation.test.ts packages/plc-simulator/src/plc-simulator.test.ts packages/plc-import-export/src/plc-import-export.test.ts manufacturers/mitsubishi/tests/fx5u.test.tsx services/api/app/ai/tests/ai-pipeline.test.tsx",
     "test:e2e": "tsx tests/e2e/plc-genius-e2e.ts"
   },
   "dependencies": {

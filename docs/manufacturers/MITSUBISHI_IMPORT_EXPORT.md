@@ -4,17 +4,21 @@
 
 All export artifacts are generated deterministically from the single structured `PLCProject` source of truth (never scraped from SVG coordinates):
 
-1. **Mitsubishi FX5U Intermediate Representation (`MitsubishiProgramIR`)**:
+1. **Modular Export Architecture (`packages/plc-import-export/src/architecture/`)**:
+   - `ExportManager`, `ExportFormatRegistry`, `ExportCompatibilityChecker`, `ExportReportGenerator`, and `MitsubishiFX5UExporter` operate directly on the single universal `PLCProject` model across all `programs[].networks[]`.
+2. **Mitsubishi FX5U Intermediate Representation (`MitsubishiProgramIR`)**:
    - Compiled by `compileProjectToMitsubishiIR()` in `manufacturers/mitsubishi/fx5u/compiler/il-compiler.ts`.
-   - Converts series elements, parallel branches (`OR` / `ORI` / `ORB`), comparison contacts, timers (`OUT T`), counters (`OUT C`), math/data instructions, and coils (`OUT` / `SET` / `RST`) into ordered `MitsubishiILStep` records with source rung/element traceability.
-2. **Instruction List Text (`.il.txt`)**:
-   - Formatted via `formatMitsubishiInstructionList()` with header metadata, CPU model, step numbers, mnemonics, operands, and `END`.
-3. **Human-Readable Engineering Report (`.report.txt`)**:
-   - Includes explicit educational/safety disclaimer, compatibility statement (`Native GX Works3 (.gx3) Export: UNSUPPORTED`), device usage inventory, rung-by-rung breakdown, validation diagnostics, and IL listing.
-4. **Universal Project JSON (`.plc.json`)**:
-   - Serialized via `@plc-genius/ladder-core`'s `serializeProject()` (schema `v2.0.0`) with integrity checksum and preserved Mitsubishi metadata.
-5. **GX Works3 Compatibility Report (`GXWorks3CompatibilityReport`)**:
-   - Structured JSON report detailing validation counts, verified mnemonics used, unsupported universal instructions, special relays used, and honest format capability flags.
+   - Converts series elements, parallel branches (`OR` / `ORI` / `ORB`), comparison contacts, timers (`OUT T`), counters (`OUT C`), math/data instructions, and coils (`OUT` / `SET` / `RST`) across all networks into continuous step-numbered `MitsubishiILStep` records with source rung/element traceability.
+3. **Instruction List (`.fx5u.il.txt`) & Structured Text Reference (`.fx5u.st.txt`)**:
+   - Multi-network step-numbered IL (`formatMitsubishiInstructionList()`) and MELSEC iQ-F Structured Text (`compileProjectToStructuredText()`, marked `EXPERIMENTAL · NOT VERIFIED IN GX WORKS3`).
+4. **GX Works3 Exchange Candidates (`.gx3.xml` & `.gx3.labels.csv`)**:
+   - `gx3_iec61131_xml` emits strict IEC 61131-10 TC6 0201 XML (`EXPERIMENTAL · NOT VERIFIED IN GX WORKS3`); `gx3_label_csv` emits UTF-16LE BOM Tab-delimited CRLF Global Label CSV (`EXPERIMENTAL · NOT VERIFIED IN GX WORKS3`, excluding `SM*`).
+5. **Human-Readable Engineering Report (`.report.txt`), Vector SVG, & PDF/HTML/CSV Documentation**:
+   - Includes explicit safety/verification disclaimer (`Native GX Works3 (.gx3) Export: UNSUPPORTED`, `officialSoftwareTested: false`), device usage inventory, rung-by-rung breakdown, validation diagnostics, and IL listing.
+6. **Universal Project JSON (`.plc.json`)**:
+   - Serialized via `@plc-genius/ladder-core`'s `serializeProject()` (schema `v2.0.0`) with integrity checksum on the Advanced Backup tab.
+7. **GX Works3 Compatibility Report (`GXWorks3CompatibilityReport`)**:
+   - Structured report detailing validation counts, supported/unsupported mnemonics, device counts, warnings, and manual engineering steps. See [gx-works3-export-compatibility.md](file:///c:/Users/yy003/Downloads/plc-genius/docs/manufacturers/mitsubishi/gx-works3-export-compatibility.md) and [gx-works3-export-testing.md](file:///c:/Users\yy003\Downloads\plc-genius\docs\manufacturers\mitsubishi\gx-works3-export-testing.md).
 
 ## Import Architecture (`manufacturers/mitsubishi/fx5u/import/`)
 

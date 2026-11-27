@@ -92,6 +92,25 @@ export function parsePLCopenXml(
   const company = (readAttr(fileHeader, 'companyName') || '').toLowerCase();
   const productModel = readAttr(fileHeader, 'productName') || 'Generic IEC 61131-3';
 
+  // Harvest <variable name="..." address="..."> bindings across globalVars / externalVars / localVars
+  const addrByVarName = new Map<string, string>();
+  for (const vm of xmlText.matchAll(/<variable\b([^>]*)>/gi)) {
+    const varName = readAttr(vm[1], 'name');
+    const addr = readAttr(vm[1], 'address');
+    if (varName && addr) {
+      addrByVarName.set(varName, addr);
+    }
+  }
+  // Harvest <inVariable localId="..."><expression>...</expression></inVariable> nodes
+  const inVarByLocalId = new Map<string, string>();
+  for (const ivm of xmlText.matchAll(/<inVariable\b([^>]*)>([\s\S]*?)<\/inVariable>/gi)) {
+    const lid = readAttr(ivm[1], 'localId');
+    const exprText = readChildTagText(ivm[2], 'expression');
+    if (lid && exprText) {
+      inVarByLocalId.set(lid, addrByVarName.get(exprText) ?? exprText);
+    }
+  }
+
   const manufacturer: ManufacturerIdentifier =
     options?.overrideManufacturer ??
     (company.includes('mitsubishi')
@@ -187,6 +206,10 @@ export function parsePLCopenXml(
         > = [];
 
         // Parse <contact>
+        const elementByXmlLocalId = new Map<string, UniversalLadderElement>();
+        const fanInRefsByElId = new Map<string, string[]>();
+        const branchNodeLocalIds = new Set<string>();
+
         for (const cMatch of section.body.matchAll(/<contact\b([^>]*)>([\s\S]*?)<\/contact>/gi)) {
           const attrs = cMatch[1];
           const inner = cMatch[2];
@@ -196,8 +219,9 @@ export function parsePLCopenXml(
           const branchRole = readAttr(attrs, 'branchRole');
           const splitRaw = readAttr(attrs, 'splitFromIndex');
           const mergeRaw = readAttr(attrs, 'mergeToIndex');
-          const addr = readChildTagText(inner, 'variable') || 'X0';
-          const symbol = readAttr(attrs, 'symbol') || addr;
+          const rawVar = readChildTagText(inner, 'variable') || 'X0';
+          const addr = addrByVarName.get(rawVar) ?? rawVar;
+          const symbol = readAttr(attrs, 'symbol') || rawVar || addr;
           const contactType: UniversalContactVariant =
             edge === 'rising'
               ? 'POSITIVE_EDGE'
@@ -206,6 +230,10 @@ export function parsePLCopenXml(
                 : negated
                   ? 'NC'
                   : 'NO';
+
+          const refs = Array.from(inner.matchAll(/<connection\b[^>]*\brefLocalId="([^"]+)"/gi)).map(
+            (m) => m[1]
+          );
 
           const el = createContact({
             id: `xml_c_${rungCounter}_${localId}`,
@@ -217,14 +245,51 @@ export function parsePLCopenXml(
               symbol,
             }),
           });
+          elementByXmlLocalId.set(localId, el);
+          if (refs.length > 0) fanInRefsByElId.set(el.id, refs);
+
           if (branchRole === 'parallel') {
             branchRecords.push({
               element: el,
               splitFromIndex: splitRaw !== undefined ? Number(splitRaw) : -1,
               mergeToIndex: mergeRaw !== undefined ? Number(mergeRaw) : 1,
             });
+            branchNodeLocalIds.add(localId);
           } else {
             mainElements.push(el);
+          }
+        }
+
+        // Identify implicit parallel branches from multi-parent fan-in <connection refLocalId="..." />
+        if (branchRecords.length === 0 && mainElements.length > 1) {
+          for (const el of mainElements) {
+            const refs = fanInRefsByElId.get(el.id);
+            if (refs && refs.length > 1) {
+              // Additional ref(s) beyond primary upstream sequential predecessor represent parallel arms
+              for (let rIdx = 1; rIdx < refs.length; rIdx++) {
+                const armTail = elementByXmlLocalId.get(refs[rIdx]);
+                if (armTail && !branchNodeLocalIds.has(refs[rIdx])) {
+                  branchNodeLocalIds.add(refs[rIdx]);
+                  const idxInMain = mainElements.indexOf(el);
+                  branchRecords.push({
+                    element: armTail,
+                    splitFromIndex: -1,
+                    mergeToIndex: idxInMain >= 0 ? idxInMain : 1,
+                  });
+                }
+              }
+            }
+          }
+          if (branchNodeLocalIds.size > 0) {
+            for (let i = mainElements.length - 1; i >= 0; i--) {
+              if (branchRecords.some((br) => br.element.id === mainElements[i].id)) {
+                const removed = mainElements.splice(i, 1)[0];
+                const mergeTarget = branchRecords.find((b) => b.element.id === removed.id);
+                if (mergeTarget && mergeTarget.mergeToIndex > i) {
+                  mergeTarget.mergeToIndex -= 1;
+                }
+              }
+            }
           }
         }
 
@@ -234,7 +299,8 @@ export function parsePLCopenXml(
           const inner = bMatch[2];
           const localId = readAttr(attrs, 'localId') || `b_${rungCounter}`;
           const typeName = (readAttr(attrs, 'typeName') || 'UNKNOWN').toUpperCase();
-          const instanceName = readAttr(attrs, 'instanceName') || '';
+          const rawInst = readAttr(attrs, 'instanceName') || '';
+          const instanceName = rawInst.replace(/^(TON|CTU)_/, '') || rawInst;
           const supportedOps = new Set([
             'TON',
             'TOF',
@@ -243,10 +309,18 @@ export function parsePLCopenXml(
             'CTU',
             'CTD',
             'MOV',
+            'DMOV',
+            'FMOV',
+            'BMOV',
+            'XCH',
             'ADD',
             'SUB',
             'MUL',
             'DIV',
+            'INC',
+            'DEC',
+            'SFTL',
+            'SFTR',
             'RST',
             'CMP_EQ',
             'CMP_NE',
@@ -254,6 +328,12 @@ export function parsePLCopenXml(
             'CMP_GE',
             'CMP_LT',
             'CMP_LE',
+            'LD=',
+            'LD<>',
+            'LD>',
+            'LD>=',
+            'LD<',
+            'LD<=',
           ]);
 
           if (!supportedOps.has(typeName)) {
@@ -270,10 +350,19 @@ export function parsePLCopenXml(
           }
 
           const varMatches = Array.from(inner.matchAll(/<variable\b([^>]*)>([\s\S]*?)<\/variable>/gi));
-          const exprs = varMatches.map((vm) => ({
-            formal: readAttr(vm[1], 'formalParameter') || 'IN',
-            value: readChildTagText(vm[2], 'expression') || '',
-          }));
+          const exprs = varMatches
+            .map((vm) => {
+              const formal = readAttr(vm[1], 'formalParameter') || 'IN';
+              if (formal === 'EN' || formal === 'ENO' || formal === 'IN' || formal === 'CU' || formal === 'Q') {
+                return { formal, value: '' };
+              }
+              const directExpr = readChildTagText(vm[2], 'expression') || '';
+              const refMatch = /<connection\b[^>]*\brefLocalId="([^"]+)"/i.exec(vm[2]);
+              const resolvedRef = refMatch ? inVarByLocalId.get(refMatch[1]) ?? '' : '';
+              const rawVal = directExpr || resolvedRef;
+              return { formal, value: addrByVarName.get(rawVal) ?? rawVal };
+            })
+            .filter((x) => x.value);
 
           const isTimer = typeName === 'TON' || typeName === 'TOF' || typeName === 'RTO' || typeName === 'TONR';
           const isCounter = typeName === 'CTU' || typeName === 'CTD';
@@ -323,8 +412,9 @@ export function parsePLCopenXml(
           const localId = readAttr(attrs, 'localId') || `o_${rungCounter}_${outputInstructions.length}`;
           const negated = readAttr(attrs, 'negated') === 'true';
           const storage = readAttr(attrs, 'storage');
-          const addr = readChildTagText(inner, 'variable') || 'Y0';
-          const symbol = readAttr(attrs, 'symbol') || addr;
+          const rawCoilVar = readChildTagText(inner, 'variable') || 'Y0';
+          const addr = addrByVarName.get(rawCoilVar) ?? rawCoilVar;
+          const symbol = readAttr(attrs, 'symbol') || rawCoilVar || addr;
           const coilType: UniversalCoilVariant =
             storage === 'set'
               ? 'SET'

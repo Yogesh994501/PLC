@@ -202,6 +202,9 @@ export interface MitsubishiRungIR {
   label: string;
   comment: string;
   enabled: boolean;
+  programName?: string;
+  networkId?: string;
+  networkName?: string;
   startStep: number;
   steps: MitsubishiILStep[];
   warnings: string[];
@@ -214,6 +217,14 @@ export interface MitsubishiProgramIR {
   projectName: string;
   programName: string;
   networkName: string;
+  networkCount?: number;
+  networks?: Array<{
+    programId: string;
+    programName: string;
+    networkId: string;
+    networkName: string;
+    rungCount: number;
+  }>;
   generatedAt: string;
   totalSteps: number;
   rungs: MitsubishiRungIR[];

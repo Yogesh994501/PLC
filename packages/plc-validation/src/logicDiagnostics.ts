@@ -34,7 +34,23 @@ const SUPPORTED_SIMULATOR_OPCODES = new Set([
   'LD>=',
   'LD<',
   'LD<=',
+  'AND=',
+  'AND<>',
+  'AND>',
+  'AND>=',
+  'AND<',
+  'AND<=',
+  'OR=',
+  'OR<>',
+  'OR>',
+  'OR>=',
+  'OR<',
+  'OR<=',
   'MOV',
+  'DMOV',
+  'FMOV',
+  'BMOV',
+  'XCH',
   'ADD',
   'SUB',
   'MUL',
@@ -146,15 +162,22 @@ export function runLogicDiagnostics(project: PLCProject): ValidationDiagnostic[]
   const writtenOutputs = new Map<string, { rungId: string; rungNumber: number; elementId: string }>();
   const declaredInputs = new Map<string, { rungId: string; rungNumber: number; elementId: string; usedInEnabledRung: boolean }>();
 
-  const sortedPrograms = [...project.programs].sort((a, b) => a.executionOrder - b.executionOrder);
+  const sortedPrograms = [...(Array.isArray(project?.programs) ? project.programs : [])].sort(
+    (a, b) => (a.executionOrder ?? 0) - (b.executionOrder ?? 0)
+  );
 
   for (const program of sortedPrograms) {
-    const sortedNetworks = [...program.networks].sort((a, b) => a.executionOrder - b.executionOrder);
+    const sortedNetworks = [...(Array.isArray(program?.networks) ? program.networks : [])].sort(
+      (a, b) => (a.executionOrder ?? 0) - (b.executionOrder ?? 0)
+    );
     for (const network of sortedNetworks) {
-      const sortedRungs = [...network.rungs].sort((a, b) => a.rungNumber - b.rungNumber);
+      const sortedRungs = [...(Array.isArray(network?.rungs) ? network.rungs : [])].sort(
+        (a, b) => (a.rungNumber ?? 0) - (b.rungNumber ?? 0)
+      );
       let seenUnconditionalEnd = false;
 
       for (const rung of sortedRungs) {
+        if (!rung || !Array.isArray(rung.elements)) continue;
         if (seenUnconditionalEnd) {
           push(
             'VAL-LOGIC-UNREACHABLE-AFTER-END',
@@ -279,9 +302,13 @@ export function runLogicDiagnostics(project: PLCProject): ValidationDiagnostic[]
               op === 'CMP_NE' ||
               op === 'NE' ||
               op === 'LD<>' ||
+              op === 'AND<>' ||
+              op === 'OR<>' ||
               op === 'CMP_GT' ||
               op === 'GT' ||
-              op === 'LD>'
+              op === 'LD>' ||
+              op === 'AND>' ||
+              op === 'OR>'
             ) {
               const opA = normalizeAddr(el.operands[0]?.reference.address);
               const opB = normalizeAddr(el.operands[1]?.reference.address);

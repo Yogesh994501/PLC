@@ -1,26 +1,22 @@
-# GX Works3 Compatibility & Verification Boundaries
+# Mitsubishi GX Works3 Compatibility Statement
 
-## Honest Compatibility Statement
+PLC GENIUS enforces honest vendor boundary reporting for **Mitsubishi Electric MELSEC iQ-F (FX5U / FX5UC)** and **GX Works3**:
 
-- **Native GX Works3 Binary Export (`.gx3`)**: **UNSUPPORTED (`nativeGx3ExportSupported: false`)**.
-- **Official Software Verification**: **NOT VERIFIED (`verifiedInOfficialSoftware: false`)**.
-- **No Fabricated Binaries**: PLC GENIUS never generates fake, renamed, or reverse-engineered `.gx3` project archives.
+1. **GX Works3 Native Project Archive (`.gx3`) — `UNSUPPORTED NATIVE BINARY`**
+   - `.gx3` is a proprietary, undocumented Mitsubishi Electric MELSOFT project archive format. Creating native `.gx3` files programmatically requires GX Works3 or an NDA-protected MELSOFT COM Open Interface (`GXW3Call.dll`).
+   - PLC GENIUS **strictly refuses** to generate fake `.gx3` binaries or rename JSON/XML files with a `.gx3` extension.
+2. **IEC 61131-10 XML Exchange (`gx3_iec61131_xml`, `.gx3.xml`) — `EXPERIMENTAL · NOT VERIFIED IN GX WORKS3`**
+   - Emits strict IEC 61131-10 TC6 0201 XML (`globalVars`, `externalVars`, `TON_T0`/`CTU_C0` local FB instances, valid element ordering) intended for `[Project] -> [Import File] -> [IEC61131-10 XML Format]` in GX Works3 >= Ver.1.070Y.
+3. **GX Works3 Global Label CSV (`gx3_label_csv`, `.gx3.labels.csv`) — `EXPERIMENTAL · NOT VERIFIED IN GX WORKS3`**
+   - Emits UTF-16LE with BOM (`0xFF 0xFE`), Tab-delimited, CRLF, all-quoted Global Label CSV (`Read from CSV File`), automatically excluding `SM*` special relays and constants.
+4. **Mitsubishi FX5U Instruction List (`mitsubishi_il`, `.fx5u.il.txt`) & Structured Text (`mitsubishi_st`, `.fx5u.st.txt`)**
+   - Multi-network step-numbered FX5U mnemonic Instruction List (`LD`/`LDI`/`AND`/`ANI`/`OR`/`ORI`/`LDP`/`LDF`/`OUT`/`SET`/`RST`/`MOV`/`DMOV`/`ADD`/`SUB`/`MUL`/`DIV`/`CMP`, comparisons, `END`) plus FX5U Structured Text reference (`EXPERIMENTAL · NOT VERIFIED IN GX WORKS3`).
+5. **Engineering Documentation & Internal Backup**
+   - Multi-network vector Ladder SVG, PDF 1.4 dossier, I/O CSV, Symbol CSV, HTML dossier, Human Engineering Report, and PLC GENIUS internal `.plc.json` backup (kept on the Advanced tab).
+6. **Vendor Verification Status (`officialSoftwareTested: false`)**
+   - GX Works3 is not installed in the build/CI host. Every generated artifact carries `officialSoftwareTested: false` until verified in official GX Works3 on an engineering workstation.
 
-The `.gx3` file format is a proprietary binary container owned by Mitsubishi Electric Corporation with undocumented internal checksums, CPU parameter blobs, and compiled bytecode tables. Fabricating `.gx3` files would risk corrupting projects or misleading control engineers.
-
-## Exchange Format Support Matrix
-
-| Format | Extension | Status | Exportable in PLC GENIUS | Verified in Official GX Works3 | Engineering Notes & Limitations |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| PLC GENIUS Universal Project | `.plc.json` | **Supported** | Yes | No | Full lossless round-trip of structured rungs, branches, comments, symbols, and FX5U metadata with SHA/FNV checksum. |
-| Mitsubishi FX5U Instruction List | `.il.txt` | **Supported (Reference)** | Yes | No | Deterministic GX Works3-style mnemonics, operands, and estimated step counts for manual review or reference entry. |
-| Human-Readable Ladder Engineering Report | `.report.txt` | **Supported** | Yes | No | Structured engineering review sheet with rung comments, device table, IL listing, and validation diagnostics. |
-| PLCopen XML | `.xml` | **Partial / Reference Only** | Inspection only | No | GX Works3 supports only a restricted subset of PLCopen XML; CPU hardware parameters and proprietary FB libraries do not round-trip. |
-| GX Works3 Native Project | `.gx3` | **Unsupported (Proprietary)** | **No** | **No** | Proprietary Mitsubishi Electric binary format. Explicitly rejected on import with clear diagnostic (`FX5U-IMP-GX3-UNSUPPORTED`). |
-
-## Recommended Engineering Workflow with GX Works3
-
-1. Design, edit, and structurally validate the ladder diagram in **PLC GENIUS** using FX5U device addressing and instruction rules.
-2. Inspect the live **Instruction List (IL)** view and resolve all FX5U validation errors and warnings (including division-by-zero guards, double-coil warnings, and `SM402` usage).
-3. Open **Export → GX Works3 Compatibility** to review the compatibility report, download the `.il.txt` reference listing, `.report.txt` engineering sheet, or `.plc.json` archive.
-4. Recreate or transcribe the verified logic inside **official Mitsubishi Electric GX Works3**, configure physical CPU/I/O parameters, run GX Works3 **Rebuild All / Convert**, and test in **GX Simulator3** before deploying to hardware.
+See detailed compatibility research and testing protocols:
+- [GX Works3 Official Compatibility Research](file:///c:/Users/yy003/Downloads/plc-genius/docs/manufacturers/mitsubishi/gx-works3-export-compatibility.md)
+- [FX5U Export Testing & Verification Protocol](file:///c:/Users/yy003/Downloads/plc-genius/docs/manufacturers/mitsubishi/gx-works3-export-testing.md)
+- [Mitsubishi FX5U Import & Export Architecture](file:///c:/Users/yy003/Downloads/plc-genius/docs/manufacturers/MITSUBISHI_IMPORT_EXPORT.md)

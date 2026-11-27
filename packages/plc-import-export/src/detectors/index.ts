@@ -5,6 +5,17 @@ function getExtension(fileName: string): string {
   return idx >= 0 ? fileName.slice(idx).toLowerCase() : '';
 }
 
+function decodeTextSample(rawBytes: Uint8Array): string {
+  const slice = rawBytes.subarray(0, 16384);
+  if (slice.byteLength >= 2 && slice[0] === 0xff && slice[1] === 0xfe) {
+    return new TextDecoder('utf-16le', { fatal: false }).decode(slice.subarray(2));
+  }
+  if (slice.byteLength >= 2 && slice[0] === 0xfe && slice[1] === 0xff) {
+    return new TextDecoder('utf-16be', { fatal: false }).decode(slice.subarray(2));
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(slice);
+}
+
 /**
  * Inspects file extension, magic bytes, and structured metadata headers
  * without executing any content. Returns honest detection confidence and
@@ -14,6 +25,7 @@ export function detectProjectFormat(params: {
   fileName: string;
   content: string | Uint8Array;
 }): FormatDetectionResult {
+  const lowerName = params.fileName.toLowerCase();
   const ext = getExtension(params.fileName);
   const rawBytes =
     typeof params.content === 'string'
@@ -23,7 +35,7 @@ export function detectProjectFormat(params: {
   const textSample =
     typeof params.content === 'string'
       ? params.content.slice(0, 8192)
-      : new TextDecoder('utf-8', { fatal: false }).decode(rawBytes.subarray(0, 8192));
+      : decodeTextSample(rawBytes);
 
   // Proprietary binary archives (honest detection — NEVER pretend to parse unsupported binary!)
   if (ext === '.gx3' || ext === '.gxw') {
@@ -188,7 +200,9 @@ export function detectProjectFormat(params: {
                 ? 'schneider'
                 : 'universal';
       return {
-        format: 'plcopen_xml',
+        format: lowerName.endsWith('.gx3.xml') || detectedMfg === 'mitsubishi'
+          ? 'gx3_iec61131_xml'
+          : 'plcopen_xml',
         category: 'GENERIC_EXCHANGE',
         manufacturer: detectedMfg,
         cpuModel: productMatch?.[1],
@@ -202,6 +216,47 @@ export function detectProjectFormat(params: {
         ],
       };
     }
+  }
+
+  // GX Works3 Global Label CSV (UTF-16LE BOM + Tab)
+  if (
+    lowerName.endsWith('.gx3.labels.csv') ||
+    (/^"Class"\t"Label Name"/i.test(textSample) && /\tVAR_GLOBAL\t/i.test(textSample))
+  ) {
+    return {
+      format: 'gx3_label_csv',
+      category: 'GENERIC_EXCHANGE',
+      manufacturer: 'mitsubishi',
+      family: 'MELSEC iQ-F (FX5U / FX5UC)',
+      cpuModel: 'FX5U-32MR/ES',
+      confidence: 'HIGH',
+      requiresManualSelection: false,
+      isBinaryArchive: false,
+      notes: [
+        'Detected GX Works3 Global Label CSV (UTF-16LE Tab-Delimited) table.',
+        'Contains label/device declarations only (no executable ladder logic rungs).',
+      ],
+    };
+  }
+
+  // MELSEC iQ-F Structured Text Reference (.fx5u.st.txt / .st.txt)
+  if (lowerName.endsWith('.fx5u.st.txt') || lowerName.endsWith('.st.txt') || ext === '.st') {
+    const isFx5u = lowerName.endsWith('.fx5u.st.txt') || /MELSEC iQ-F|GX Works3/i.test(textSample);
+    return {
+      format: isFx5u ? 'mitsubishi_st' : 'iec_st',
+      category: 'GENERIC_EXCHANGE',
+      manufacturer: isFx5u ? 'mitsubishi' : 'universal',
+      family: isFx5u ? 'MELSEC iQ-F (FX5U / FX5UC)' : undefined,
+      cpuModel: isFx5u ? 'FX5U-32MR/ES' : undefined,
+      confidence: 'MEDIUM',
+      requiresManualSelection: !isFx5u,
+      isBinaryArchive: false,
+      notes: [
+        isFx5u
+          ? 'Detected Mitsubishi FX5U Structured Text reference file (ST POU pasting template).'
+          : 'Detected IEC 61131-3 Structured Text file.',
+      ],
+    };
   }
 
   // Mitsubishi FX5U Instruction List (.il / .txt)

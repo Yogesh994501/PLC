@@ -28,6 +28,7 @@ import {
 } from '../../manufacturers/core/index';
 import {
   buildVendorImportInstructions,
+  defaultExportManager,
   evaluateExportCompatibility,
   exportProjectFile,
   generateConversionLossReport,
@@ -179,11 +180,28 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
   );
 
   const [selectedCompatFormat, setSelectedCompatFormat] = useState<ProjectFormatId>(() => {
-    const firstEx = listExportFormatsForTarget(resolveDefaultTargetSelection(project)).find(
+    const def = resolveDefaultTargetSelection(project);
+    if (def.manufacturer === 'mitsubishi') return 'gx3_iec61131_xml';
+    const firstEx = listExportFormatsForTarget(def).find(
       (f) => f.classification === 'EXCHANGE_FORMAT'
     );
     return firstEx?.formatId ?? 'plcopen_xml';
   });
+  const [selectedExportFormat, setSelectedExportFormat] = useState<ProjectFormatId>(() => {
+    const def = resolveDefaultTargetSelection(project);
+    if (def.manufacturer === 'mitsubishi') return 'gx3_iec61131_xml';
+    const firstEx = listExportFormatsForTarget(def).find(
+      (f) => f.classification === 'EXCHANGE_FORMAT'
+    );
+    return firstEx?.formatId ?? 'plcopen_xml';
+  });
+  const [validationSnapshot, setValidationSnapshot] = useState<{
+    checkedAt: string;
+    formatId: ProjectFormatId;
+    canExport: boolean;
+    errorCount: number;
+    warningCount: number;
+  } | null>(null);
 
   const activeCompatFormat: ProjectFormatId = useMemo(() => {
     if (formatOptions.some((o) => o.formatId === selectedCompatFormat)) {
@@ -191,6 +209,32 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
     }
     return exchangeOptions[0]?.formatId ?? docOptions[0]?.formatId ?? 'plcopen_xml';
   }, [formatOptions, selectedCompatFormat, exchangeOptions, docOptions]);
+
+  const activeExportFormat: ProjectFormatId = useMemo(() => {
+    if (formatOptions.some((o) => o.formatId === selectedExportFormat)) {
+      return selectedExportFormat;
+    }
+    return (
+      exchangeOptions.find((o) => o.formatId === 'gx3_iec61131_xml')?.formatId ??
+      exchangeOptions[0]?.formatId ??
+      docOptions[0]?.formatId ??
+      'plcopen_xml'
+    );
+  }, [formatOptions, selectedExportFormat, exchangeOptions, docOptions]);
+
+  const selectedExportOption = useMemo(
+    () =>
+      formatOptions.find((o) => o.formatId === activeExportFormat) ??
+      exchangeOptions[0] ??
+      docOptions[0] ??
+      null,
+    [formatOptions, activeExportFormat, exchangeOptions, docOptions]
+  );
+
+  const exportPreview = useMemo(
+    () => defaultExportManager.checker.summarize(project, targetSelection, activeExportFormat),
+    [project, targetSelection, activeExportFormat]
+  );
 
   const compatibilityReport = useMemo(
     () => evaluateExportCompatibility(project, targetSelection, activeCompatFormat),
@@ -266,10 +310,16 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
       engineeringSoftware: fam?.engineeringSoftware ?? adapter?.engineeringSoftware ?? 'IEC IDE',
     };
     setTargetSelection(nextSel);
-    const firstEx = listExportFormatsForTarget(nextSel).find(
-      (f) => f.classification === 'EXCHANGE_FORMAT'
-    );
-    if (firstEx) setSelectedCompatFormat(firstEx.formatId);
+    const nextFmt =
+      mfgId === 'mitsubishi'
+        ? 'gx3_iec61131_xml'
+        : listExportFormatsForTarget(nextSel).find((f) => f.classification === 'EXCHANGE_FORMAT')
+            ?.formatId;
+    if (nextFmt) {
+      setSelectedCompatFormat(nextFmt);
+      setSelectedExportFormat(nextFmt);
+    }
+    setValidationSnapshot(null);
     setPreviewFormat(null);
     setErrorBanner(null);
   };
@@ -387,7 +437,40 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
     }
   };
 
-  const handleInspectImport = (overrideName?: string, overrideBody?: string) => {
+  const handleValidateBeforeExport = () => {
+    setErrorBanner(null);
+    const result = defaultExportManager.previewExport(
+      project,
+      targetSelection,
+      activeExportFormat
+    );
+    const compat = result.compatibility;
+    setValidationSnapshot({
+      checkedAt: new Date().toLocaleTimeString([], { hour12: false }),
+      formatId: activeExportFormat,
+      canExport: compat.canExport,
+      errorCount: compat.errorCount,
+      warningCount: compat.warningCount,
+    });
+    if (!compat.canExport) {
+      setErrorBanner(
+        compat.errors[0]?.message ||
+          `Pre-export validation found ${compat.errorCount} blocking issue(s) for ${targetSelection.cpuModel}.`
+      );
+      setStatusMessage(null);
+      return;
+    }
+    setStatusMessage(
+      `Validation PASSED for ${targetSelection.cpuModel} (${selectedExportOption?.label ?? activeExportFormat}): ${compat.errorCount} error(s), ${compat.warningCount} warning(s). Official IDE verified: NO.`
+    );
+  };
+
+  const handlePreviewSelectedFormat = () => {
+    setErrorBanner(null);
+    setPreviewFormat((prev) => (prev === activeExportFormat ? null : activeExportFormat));
+  };
+
+  const handleInspectImport = (overrideName?: string, overrideBody?: string | Uint8Array) => {
     const fileName = overrideName ?? importFileName;
     const content = overrideBody ?? importContent;
     setImportReport(importProjectFile({ fileName, content }));
@@ -399,11 +482,21 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
     setImportFileName(file.name);
     const reader = new FileReader();
     reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        const bytes = new Uint8Array(reader.result);
+        const textPreview =
+          bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe
+            ? new TextDecoder('utf-16le', { fatal: false }).decode(bytes.subarray(2))
+            : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        setImportContent(textPreview);
+        handleInspectImport(file.name, bytes);
+        return;
+      }
       const raw = typeof reader.result === 'string' ? reader.result : '';
       setImportContent(raw);
       handleInspectImport(file.name, raw);
     };
-    reader.readAsText(file);
+    reader.readAsArrayBuffer(file);
   };
 
   const vendorSteps = useMemo(
@@ -429,7 +522,9 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
         <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#0B0F17] px-4 py-3 sm:px-5">
           <div className="min-w-0">
             <h2 id="unified-export-modal-title" className="truncate text-sm font-bold text-white">
-              PLC Project Export, Verification &amp; Conversion
+              {targetSelection.manufacturer === 'mitsubishi'
+                ? 'MITSUBISHI FX5U — EXPORT CENTER'
+                : 'PLC Project Export, Verification & Conversion'}
             </h2>
             <p className="truncate text-[11px] text-[#8F9BAE]">
               Project: <span className="text-white font-medium">{project.name}</span> · Target:{' '}
@@ -676,6 +771,145 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
                 </div>
               )}
 
+              {/* Export Preview Telemetry & Action Center */}
+              <section
+                data-testid="export-preview-summary"
+                className="rounded-lg border border-blue-500/30 bg-[#121925] p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-blue-300">
+                      Export Preview &amp; Pre-Flight Check
+                    </div>
+                    <div className="text-[11px] text-[#B8C4D4]">
+                      Selected Format:{' '}
+                      <span className="font-semibold text-white">
+                        {selectedExportOption?.label ?? activeExportFormat}
+                      </span>{' '}
+                      <span className="font-mono text-[#8F9BAE]">
+                        ({selectedExportOption?.fileExtension ?? ''})
+                      </span>
+                    </div>
+                  </div>
+                  {validationSnapshot && validationSnapshot.formatId === activeExportFormat && (
+                    <span
+                      data-testid="export-validation-status"
+                      className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                        validationSnapshot.canExport
+                          ? 'border-emerald-600/60 bg-emerald-950/40 text-emerald-300'
+                          : 'border-red-600/60 bg-red-950/40 text-red-300'
+                      }`}
+                    >
+                      {validationSnapshot.canExport ? 'VALIDATED' : 'BLOCKED'} ·{' '}
+                      {validationSnapshot.errorCount}E / {validationSnapshot.warningCount}W (
+                      {validationSnapshot.checkedAt})
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 font-mono text-[10.5px] sm:grid-cols-5 lg:grid-cols-9">
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">PLC MODEL</div>
+                    <div className="truncate font-semibold text-white">{exportPreview.plcModel}</div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">CPU TYPE</div>
+                    <div className="truncate font-semibold text-blue-300">{exportPreview.cpuType}</div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">IDE VERSION</div>
+                    <div className="truncate font-semibold text-white">
+                      {exportPreview.softwareVersion}
+                    </div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">NETWORKS</div>
+                    <div className="font-bold text-white tabular-nums">{exportPreview.networkCount}</div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">RUNGS</div>
+                    <div className="font-bold text-white tabular-nums">{exportPreview.rungCount}</div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">INSTRUCTIONS</div>
+                    <div className="font-bold text-white tabular-nums">
+                      {exportPreview.instructionCount}
+                    </div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">DEVICES</div>
+                    <div className="font-bold text-white tabular-nums">{exportPreview.deviceCount}</div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">UNSUPPORTED</div>
+                    <div
+                      className={`font-bold tabular-nums ${
+                        exportPreview.unsupportedInstructions.length > 0
+                          ? 'text-red-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      {exportPreview.unsupportedInstructions.length}
+                    </div>
+                  </div>
+                  <div className="rounded border border-white/[0.07] bg-[#0B0F17] p-2">
+                    <div className="text-[9px] text-[#7F8CA1]">WARNINGS</div>
+                    <div className="font-bold text-amber-300 tabular-nums">
+                      {exportPreview.compatibilityWarnings.length}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    data-testid="export-validate-btn"
+                    onClick={handleValidateBeforeExport}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#2F3947] bg-[#182130] px-2.5 py-1.5 text-[11px] font-medium text-white hover:border-blue-500 transition-colors"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                    Validate Before Export
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="export-preview-selected-btn"
+                    onClick={handlePreviewSelectedFormat}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#2F3947] bg-[#182130] px-2.5 py-1.5 text-[11px] font-medium text-white hover:border-blue-500 transition-colors"
+                  >
+                    <Code2 className="h-3.5 w-3.5 text-blue-400" />
+                    {previewFormat === activeExportFormat ? 'Hide Preview' : 'Preview Export'}
+                  </button>
+                  <SpecularButton
+                    size="xs"
+                    variant="primary"
+                    data-testid="export-execute-btn"
+                    disabled={
+                      !selectedExportOption ||
+                      !selectedExportOption.supported ||
+                      (selectedExportOption.classification !== 'DOCUMENTATION' && !confirmedSafety) ||
+                      exportPreview.blockingErrors.length > 0
+                    }
+                    onClick={() => selectedExportOption && handleDownloadOption(selectedExportOption)}
+                    className="font-semibold"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export File ({selectedExportOption?.fileExtension ?? ''})
+                  </SpecularButton>
+                  <button
+                    type="button"
+                    data-testid="export-view-report-btn"
+                    onClick={() => {
+                      setSelectedCompatFormat(activeExportFormat);
+                      setActiveTab('compatibility');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#2F3947] bg-[#182130] px-2.5 py-1.5 text-[11px] font-medium text-blue-300 hover:border-blue-500 transition-colors"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    View Export Report
+                  </button>
+                </div>
+              </section>
+
               {/* Category 1: Native Project Export (Honest Status) */}
               <section className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -744,24 +978,43 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
                       opt.formatId
                     );
                     const blocked = !fmtCompat.canExport;
+                    const isSelected = activeExportFormat === opt.formatId;
+                    const statusBadgeText = blocked
+                      ? 'BLOCKED'
+                      : targetSelection.manufacturer === 'mitsubishi'
+                        ? opt.experimental
+                          ? 'EXPERIMENTAL · NOT VERIFIED IN GX WORKS3'
+                          : 'AVAILABLE · NOT VERIFIED IN GX WORKS3'
+                        : opt.experimental
+                          ? 'EXPERIMENTAL · NOT VERIFIED IN IDE'
+                          : 'NOT VERIFIED IN IDE';
                     return (
                       <div
                         key={opt.formatId}
                         data-testid={`exchange-format-${opt.formatId}`}
-                        className={`flex flex-col justify-between rounded-lg border p-3.5 space-y-2.5 ${
+                        onClick={() => setSelectedExportFormat(opt.formatId)}
+                        className={`flex cursor-pointer flex-col justify-between rounded-lg border p-3.5 space-y-2.5 transition-colors ${
                           blocked
                             ? 'border-red-800/50 bg-[#18141A]'
-                            : 'border-[#2D3849] bg-[#141B26]'
+                            : isSelected
+                              ? 'border-blue-500 bg-[#172233] ring-1 ring-blue-500/60'
+                              : 'border-[#2D3849] bg-[#141B26] hover:border-blue-500/50'
                         }`}
                       >
                         <div className="space-y-1">
                           <div className="flex items-start justify-between gap-2">
                             <div className="font-semibold text-white">{opt.label}</div>
-                            {opt.experimental && (
-                              <span className="shrink-0 rounded border border-amber-600/50 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[9.5px] text-amber-300">
-                                PARTIAL
-                              </span>
-                            )}
+                            <span
+                              className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                                blocked
+                                  ? 'border-red-600/60 bg-red-950/40 text-red-300'
+                                  : opt.experimental
+                                    ? 'border-amber-600/50 bg-amber-950/40 text-amber-300'
+                                    : 'border-sky-600/50 bg-sky-950/40 text-sky-300'
+                              }`}
+                            >
+                              {statusBadgeText}
+                            </span>
                           </div>
                           <p className="text-[11px] text-[#9AA6B8] leading-snug">
                             {opt.description}
@@ -779,9 +1032,13 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
                         <div className="flex items-center justify-between gap-2 pt-1">
                           <button
                             type="button"
-                            onClick={() =>
-                              setPreviewFormat(previewFormat === opt.formatId ? null : opt.formatId)
-                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedExportFormat(opt.formatId);
+                              setPreviewFormat(
+                                previewFormat === opt.formatId ? null : opt.formatId
+                              );
+                            }}
                             className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-300 hover:underline"
                           >
                             <Code2 className="h-3.5 w-3.5" />
@@ -793,7 +1050,11 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
                             variant={blocked || !confirmedSafety ? 'surface' : 'primary'}
                             disabled={blocked || !confirmedSafety}
                             data-testid={`download-${opt.formatId}-btn`}
-                            onClick={() => handleDownloadOption(opt)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedExportFormat(opt.formatId);
+                              handleDownloadOption(opt);
+                            }}
                             className="font-semibold"
                           >
                             <Download className="h-3.5 w-3.5" />
@@ -842,9 +1103,14 @@ export const UnifiedExportModal: React.FC<UnifiedExportModalProps> = ({
 
               {/* Category 3: Engineering Documentation Exports */}
               <section className="space-y-2">
-                <h3 className="text-[11px] font-bold uppercase tracking-wider text-[#9AA6B8]">
-                  3. Ladder Documentation &amp; Schematic Export
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-[#9AA6B8]">
+                    3. Ladder Documentation &amp; Schematic Export
+                  </h3>
+                  <span className="rounded border border-emerald-700/40 bg-emerald-950/30 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-300">
+                    AVAILABLE (DOCS ONLY)
+                  </span>
+                </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                   {docOptions.map((opt) => (
                     <button

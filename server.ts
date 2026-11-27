@@ -392,6 +392,8 @@ async function startServer() {
   app.use('/api/v1/import-export/import', largeJsonParser);
   app.use('/api/v1/import-export/detect', largeJsonParser);
   app.use('/api/v1/import-export/export', largeJsonParser);
+  app.use('/api/v1/import-export/preview', largeJsonParser);
+  app.use('/api/v1/import-export/report', largeJsonParser);
   app.use('/api/v1/import-export/conversion-report', largeJsonParser);
   app.use((req, res, next) => {
     if (
@@ -399,6 +401,8 @@ async function startServer() {
       req.path === '/api/v1/import-export/import' ||
       req.path === '/api/v1/import-export/detect' ||
       req.path === '/api/v1/import-export/export' ||
+      req.path === '/api/v1/import-export/preview' ||
+      req.path === '/api/v1/import-export/report' ||
       req.path === '/api/v1/import-export/conversion-report'
     ) {
       next();

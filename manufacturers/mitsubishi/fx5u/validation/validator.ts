@@ -531,9 +531,10 @@ export function validateFX5UProject(
   // Track double-coil OUT assignments across the program
   const outCoilMap = new Map<string, Array<{ rungId: string; rungNumber: number; elementId: string }>>();
 
-  for (const program of project.programs) {
-    for (const network of program.networks) {
-      for (const rung of network.rungs) {
+  for (const program of project.programs ?? []) {
+    for (const network of program?.networks ?? []) {
+      for (const rung of network?.rungs ?? []) {
+        if (!rung || !Array.isArray(rung.elements)) continue;
         const rungDiags = validateFX5URung(rung, cpuModel);
         diagnostics.push(...rungDiags);
 
@@ -550,8 +551,8 @@ export function validateFX5UProject(
         }
 
         // Collect NORMAL OUT coils for FX5U double-coil detection
-        for (const out of rung.outputInstructions) {
-          if (out.kind === 'coil' && out.coilType === 'NORMAL') {
+        for (const out of rung.outputInstructions ?? []) {
+          if (out?.kind === 'coil' && out.coilType === 'NORMAL' && out.device?.address) {
             const addr = out.device.address.trim().toUpperCase();
             if (!isSymbolicUniversalAddress(addr)) {
               const list = outCoilMap.get(addr) ?? [];

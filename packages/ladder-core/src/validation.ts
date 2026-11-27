@@ -63,7 +63,23 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
 
   // 1. Project-level checks
   registerId(project.id, 'PLCProject');
-  if (!project.name.trim()) {
+  if (!project || typeof project !== 'object') {
+    issues.push({
+      severity: 'error',
+      errorCode: 'STRUCT_INVALID_PROJECT',
+      message: 'PLCProject object is missing or malformed.',
+      suggestions: ['Provide a valid structured PLCProject object.'],
+    });
+    return {
+      valid: false,
+      checkedAt: new Date().toISOString(),
+      errorCount: 1,
+      warningCount: 0,
+      infoCount: 0,
+      issues,
+    };
+  }
+  if (!(project.name ?? '').trim()) {
     issues.push({
       severity: 'error',
       errorCode: 'STRUCT_MISSING_PROJECT_NAME',
@@ -71,7 +87,7 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
       suggestions: ['Provide a descriptive project name.'],
     });
   }
-  if (!project.plcModel.trim()) {
+  if (!(project.plcModel ?? '').trim()) {
     issues.push({
       severity: 'warning',
       errorCode: 'STRUCT_MISSING_PLC_MODEL',
@@ -79,7 +95,8 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
       suggestions: ['Select a PLC model or keep GENERIC_IEC_61131_3 during early design.'],
     });
   }
-  if (!Array.isArray(project.programs) || project.programs.length === 0) {
+  const projectPrograms = Array.isArray(project.programs) ? project.programs : [];
+  if (projectPrograms.length === 0) {
     issues.push({
       severity: 'error',
       errorCode: 'STRUCT_NO_PROGRAMS',
@@ -92,9 +109,10 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
   const programOrders = new Set<number>();
   const standardCoilWrites = new Map<string, Array<{ rungId: string; elementId: string; rungNumber: number }>>();
 
-  for (const program of project.programs) {
+  for (const program of projectPrograms) {
+    if (!program || typeof program !== 'object') continue;
     registerId(program.id, 'PLCProgram');
-    if (!program.name.trim()) {
+    if (!(program.name ?? '').trim()) {
       issues.push({
         severity: 'error',
         errorCode: 'STRUCT_MISSING_PROGRAM_NAME',
@@ -120,7 +138,8 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
       programOrders.add(program.executionOrder);
     }
 
-    if (program.networks.length === 0) {
+    const programNetworks = Array.isArray(program.networks) ? program.networks : [];
+    if (programNetworks.length === 0) {
       issues.push({
         severity: 'warning',
         errorCode: 'STRUCT_EMPTY_PROGRAM',
@@ -130,7 +149,8 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
     }
 
     const networkOrders = new Set<number>();
-    for (const network of program.networks) {
+    for (const network of programNetworks) {
+      if (!network || typeof network !== 'object') continue;
       registerId(network.id, 'LadderNetwork');
       if (!Number.isInteger(network.executionOrder) || network.executionOrder < 0) {
         issues.push({
@@ -151,7 +171,13 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
       }
 
       const rungNumbers = new Set<number>();
-      for (const rung of network.rungs) {
+      for (const rung of Array.isArray(network.rungs) ? network.rungs : []) {
+        if (!rung || typeof rung !== 'object') continue;
+        const safeOutputs = Array.isArray(rung.outputInstructions) ? rung.outputInstructions : [];
+        const safeBranches = Array.isArray(rung.branches) ? rung.branches : [];
+        const safeElements = Array.isArray(rung.elements) ? rung.elements : [];
+        const safeMainIds = Array.isArray(rung.mainPath?.elementIds) ? rung.mainPath.elementIds : [];
+
         registerId(rung.id, 'LadderRung', rung.id);
         if (!Number.isInteger(rung.rungNumber) || rung.rungNumber < 0) {
           issues.push({
@@ -173,7 +199,7 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
           rungNumbers.add(rung.rungNumber);
         }
 
-        if (rung.outputInstructions.length === 0) {
+        if (safeOutputs.length === 0) {
           issues.push({
             severity: 'error',
             errorCode: 'STRUCT_MISSING_OUTPUT',
@@ -183,12 +209,12 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
           });
         }
 
-        for (const br of rung.branches) {
-          registerId(br.id, 'LadderBranch', rung.id);
+        for (const br of safeBranches) {
+          if (br) registerId(br.id, 'LadderBranch', rung.id);
         }
 
-        const rungElMap = new Map(rung.elements.map((e) => [e.id, e]));
-        for (const elId of rung.mainPath.elementIds) {
+        const rungElMap = new Map(safeElements.filter(Boolean).map((e) => [e.id, e]));
+        for (const elId of safeMainIds) {
           if (!rungElMap.has(elId)) {
             issues.push({
               severity: 'error',
@@ -201,10 +227,11 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
           }
         }
 
-        for (const el of rung.elements) {
+        for (const el of safeElements) {
+          if (!el) continue;
           registerId(el.id, `LadderElement(${el.kind})`, rung.id, el.id);
 
-          if (!el.device || !el.device.address.trim()) {
+          if (!el.device || !(el.device.address ?? '').trim()) {
             issues.push({
               severity: 'error',
               errorCode: 'STRUCT_MISSING_DEVICE_ADDRESS',
@@ -237,7 +264,7 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
                 suggestions: ['Use NORMAL, SET, RESET, or NEGATED.'],
               });
             }
-            if (el.device.deviceFamily === 'INPUT') {
+            if (el.device?.deviceFamily === 'INPUT') {
               issues.push({
                 severity: 'error',
                 errorCode: 'STRUCT_COIL_DRIVES_INPUT',
@@ -247,7 +274,7 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
                 suggestions: ['Target an OUTPUT or INTERNAL_RELAY device instead.'],
               });
             }
-            if (el.coilType === 'NORMAL' || el.coilType === 'NEGATED') {
+            if ((el.coilType === 'NORMAL' || el.coilType === 'NEGATED') && el.device?.address) {
               const key = `${el.device.deviceFamily}:${el.device.address.toUpperCase()}`;
               const list = standardCoilWrites.get(key) ?? [];
               list.push({ rungId: rung.id, elementId: el.id, rungNumber: rung.rungNumber });
@@ -264,7 +291,7 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
                 suggestions: ['Use TIMER, COUNTER, COMPARE, ARITHMETIC, MOVE, SHIFT, DATA_CONVERSION, or FUNCTION_BLOCK.'],
               });
             }
-            if (!el.opcode.trim()) {
+            if (!(el.opcode ?? '').trim()) {
               issues.push({
                 severity: 'error',
                 errorCode: 'STRUCT_MISSING_OPCODE',
@@ -288,7 +315,17 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
         }
 
         // 3. Explicit connectivity validation
-        issues.push(...validateRungConnectivity(rung));
+        if (rung.connectivity && Array.isArray(rung.connectivity.nodes) && Array.isArray(rung.connectivity.connections)) {
+          issues.push(...validateRungConnectivity(rung));
+        } else {
+          issues.push({
+            severity: 'error',
+            errorCode: 'CONN_MISSING_CONNECTIVITY',
+            message: `Rung ${rung.rungNumber} ("${rung.label}") is missing a valid connectivity graph.`,
+            rungId: rung.id,
+            suggestions: ['Restore nodes and connections via createRung().'],
+          });
+        }
       }
     }
   }
@@ -311,7 +348,7 @@ export function validateUniversalProject(project: PLCProject): StructuralValidat
     }
   }
 
-  if (project.projectSettings.educationalSafetyBanner) {
+  if (project.projectSettings?.educationalSafetyBanner) {
     issues.push({
       severity: 'info',
       errorCode: 'SAFETY_NOTICE',

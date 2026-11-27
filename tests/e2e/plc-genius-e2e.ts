@@ -213,6 +213,59 @@ async function verifyApiSurface(baseUrl: string): Promise<void> {
     body: JSON.stringify({ project: sampleProj, targetManufacturer: 'siemens' }),
   });
   assert.equal(convRes.status, 200);
+
+  // Verify FX5U preview, report, blocked .gx3, and honest GX Works3 exchange export endpoints
+  const fxTarget = {
+    manufacturer: 'mitsubishi',
+    familyId: 'melsec-iq-f-fx5u',
+    cpuModel: 'FX5U-32MR/ES',
+    firmwareVersion: 'V1.280',
+    engineeringSoftware: 'GX Works3',
+  };
+  const previewApiRes = await fetch(`${baseUrl}/api/v1/import-export/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: sampleProj, format: 'gx3_iec61131_xml', targetSelection: fxTarget }),
+  });
+  assert.equal(previewApiRes.status, 200);
+  const previewApiBody = (await previewApiRes.json()) as {
+    summary: { plcModel: string; networkCount: number };
+    compatibility: { canExport: boolean; officialSoftwareTested: boolean };
+  };
+  assert.equal(previewApiBody.compatibility.officialSoftwareTested, false);
+  assert.ok(previewApiBody.summary.networkCount >= 1);
+
+  const reportApiRes = await fetch(`${baseUrl}/api/v1/import-export/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: sampleProj, format: 'gx3_iec61131_xml', targetSelection: fxTarget }),
+  });
+  assert.equal(reportApiRes.status, 200);
+  const reportApiBody = (await reportApiRes.json()) as { textReport: string };
+  assert.ok(reportApiBody.textReport.includes('Official IDE Tested : NO'));
+
+  const blockedGx3Api = await fetch(`${baseUrl}/api/v1/import-export/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: sampleProj, format: 'mitsubishi_gx3', targetSelection: fxTarget }),
+  });
+  assert.equal(blockedGx3Api.status, 422, 'Fake .gx3 export must return HTTP 422');
+
+  const csvApiRes = await fetch(`${baseUrl}/api/v1/import-export/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: sampleProj, format: 'gx3_label_csv', targetSelection: fxTarget }),
+  });
+  assert.equal(csvApiRes.status, 200);
+  const csvApiBody = (await csvApiRes.json()) as {
+    report: { officialSoftwareTested: boolean; artifact?: { fileName: string; binaryBase64?: string } };
+  };
+  assert.equal(csvApiBody.report.officialSoftwareTested, false);
+  assert.ok(csvApiBody.report.artifact?.fileName.endsWith('.gx3.labels.csv'));
+  assert.ok(csvApiBody.report.artifact?.binaryBase64, 'Label CSV endpoint must return binaryBase64');
+  const csvDecoded = Buffer.from(csvApiBody.report.artifact!.binaryBase64!, 'base64');
+  assert.equal(csvDecoded[0], 0xff);
+  assert.equal(csvDecoded[1], 0xfe);
 }
 
 async function runDesktopJourneys(page: Page, baseUrl: string): Promise<void> {
@@ -649,22 +702,58 @@ async function runDiagramFirstGenerationJourney(
     await page.getByRole('button', { name: 'Single Scan' }).click();
     await expect(page.getByTestId('editor-live-simulation-panel')).toBeVisible();
 
-    // 9-12. Open Export PLC Project -> GX Works3 FX5U -> verify honest .gx3 unavailable -> export FX5U IL
+    // 9-12. Open Export PLC Project -> MITSUBISHI FX5U EXPORT CENTER
     await page.locator('[data-testid="ladder-editor-workspace"] button[title*="FX5U Export" i]').click();
     const modal = page.locator('[role="dialog"]');
     await expect(modal).toBeVisible();
+    await expect(modal.locator('#unified-export-modal-title')).toContainText(/MITSUBISHI FX5U/i);
     assert.equal(await modal.getByTestId('export-target-manufacturer').inputValue(), 'mitsubishi');
     await expect(modal.getByTestId('native-format-mitsubishi_gx3')).toContainText(/UNSUPPORTED NATIVE BINARY/i);
+    await expect(modal.getByTestId('export-preview-summary')).toBeVisible();
+
+    // Validate & preview GX Works3 IEC 61131-10 XML inside the Export Center
+    await modal.getByTestId('export-validate-btn').click();
+    await expect(modal.getByTestId('export-validation-status')).toContainText(/VALIDATED/i);
+    await modal.getByTestId('export-preview-selected-btn').click();
+    await expect(modal).toContainText('<project xmlns="http://www.plcopen.org/xml/tc6_0201"');
+
     if (captureShots) {
       await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'after_diagram_first_export_modal.png') });
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'after_gx3_export_center.png') });
     }
 
-    // Confirm safety & download real FX5U IL artifact
+    // Confirm safety & export IEC 61131-10 XML (.gx3.xml), UTF-16LE Global Label CSV, and FX5U IL
     await modal.locator('label:has([data-testid="export-safety-confirm-switch"])').click();
+
+    const dlXmlPromise = page.waitForEvent('download');
+    await modal.getByTestId('export-execute-btn').click();
+    const dlXml = await dlXmlPromise;
+    assert.ok(dlXml.suggestedFilename().endsWith('.gx3.xml'), `Expected .gx3.xml, got ${dlXml.suggestedFilename()}`);
+
+    const dlCsvPromise = page.waitForEvent('download');
+    await modal.getByTestId('download-gx3_label_csv-btn').click();
+    const dlCsv = await dlCsvPromise;
+    assert.ok(dlCsv.suggestedFilename().endsWith('.gx3.labels.csv'), `Expected .gx3.labels.csv, got ${dlCsv.suggestedFilename()}`);
+    const csvStream = await dlCsv.createReadStream();
+    if (csvStream) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of csvStream) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const csvBuf = Buffer.concat(chunks);
+      assert.equal(csvBuf[0], 0xff, 'Global Label CSV must start with UTF-16LE BOM 0xFF');
+      assert.equal(csvBuf[1], 0xfe, 'Global Label CSV must start with UTF-16LE BOM 0xFE');
+    }
+
     const downloadPromise = page.waitForEvent('download');
     await modal.getByTestId('download-mitsubishi_il-btn').click();
     const dl = await downloadPromise;
     assert.ok(dl.suggestedFilename().endsWith('.fx5u.il.txt'), `Expected .fx5u.il.txt, got ${dl.suggestedFilename()}`);
+
+    // View Export Report tab explicitly
+    await modal.getByTestId('export-view-report-btn').click();
+    await expect(modal.getByTestId('export-compatibility-report')).toBeVisible();
+    await expect(modal.getByTestId('export-compatibility-report')).toContainText(/OFFICIAL IDE TESTED/i);
 
     // Verify Advanced / Internal Backup JSON still round-trips via Open & Import modal
     await modal.locator('[role="tab"]', { hasText: /Advanced \/ Internal Backup/i }).click();

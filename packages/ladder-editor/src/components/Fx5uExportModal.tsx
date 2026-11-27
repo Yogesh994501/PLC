@@ -5,6 +5,7 @@ import { UnifiedExportModal } from '../../../../src/components/UnifiedExportModa
 export interface Fx5uExportModalProps {
   project: PLCProject;
   documentVersion: string;
+  svgElement?: SVGSVGElement | null;
   onClose: () => void;
   onImportProject?: (project: PLCProject, summary: string) => void;
 }
@@ -12,6 +13,7 @@ export interface Fx5uExportModalProps {
 export const Fx5uExportModal: React.FC<Fx5uExportModalProps> = ({
   project,
   documentVersion,
+  svgElement = null,
   onClose,
   onImportProject,
 }) => {
@@ -19,6 +21,7 @@ export const Fx5uExportModal: React.FC<Fx5uExportModalProps> = ({
     <UnifiedExportModal
       project={project}
       documentVersion={documentVersion}
+      svgElement={svgElement}
       onClose={onClose}
       onApplyConvertedProject={onImportProject}
       onImportProject={onImportProject}

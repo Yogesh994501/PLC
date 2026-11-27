@@ -945,3 +945,267 @@ export const FX5U_DEMO_PROJECTS: FX5UDemoProjectDescriptor[] = [
     buildProject: createFX5UParkingSystemDemo,
   },
 ];
+
+/**
+ * Repeatable 8-Feature Mitsubishi FX5U Export Verification Fixture (Phase 6):
+ * 1. Start/stop motor control (X0/X1)
+ * 2. Seal-in circuit (Y0)
+ * 3. Parallel bypass branch (X2)
+ * 4. Timer (OUT T0 K50 = 5.0s)
+ * 5. Counter (OUT C0 K10)
+ * 6. SET and RST (SET Y1 / RST C0 & RST Y1)
+ * 7. Data register operations (MOV K100 D0, DMOV D0 D2, ADD D0 K5 D6, guarded DIV D6 K2 D10)
+ * 8. Comparison instructions (LD>= D6 K105 -> SET Y2)
+ * Organized cleanly across 2 distinct networks to verify multi-network preservation.
+ */
+export function createFx5uExportVerificationProject(): PLCProject {
+  const x0 = fx5uDev('X0', 'START_PB', 'Motor Start Pushbutton (NO)');
+  const x1 = fx5uDev('X1', 'STOP_PB', 'Motor Stop Pushbutton (NC)');
+  const x2 = fx5uDev('X2', 'BYPASS_SW', 'Parallel Bypass Selector');
+  const x3 = fx5uDev('X3', 'PART_PULSE', 'Part Counter Sensor Pulse');
+  const x4 = fx5uDev('X4', 'BATCH_RESET', 'Reset Batch & Alarms Pushbutton');
+  const y0 = fx5uDev('Y0', 'MOTOR_RUN', 'Main Motor Contactor');
+  const y1 = fx5uDev('Y1', 'BATCH_LATCH', 'Latched Batch Complete Output (SET/RST)');
+  const y2 = fx5uDev('Y2', 'HIGH_VAL_ALM', 'Comparison Triggered Output (D6 >= 105)');
+  const y3 = fx5uDev('Y3', 'DELAY_READY', '5s Timer T0 Done Indicator');
+  const t0 = fx5uDev('T0', 'TMR_DELAY', '5.0-second Startup Delay Timer');
+  const c0 = fx5uDev('C0', 'CNT_BATCH', '10-part 16-bit Batch Counter');
+  const d0 = fx5uDev('D0', 'BASE_SP', 'Base Setpoint Word D0');
+  const d2 = fx5uDev('D2', 'SHADOW_DW', 'Double-Word Mirror D2..D3 (DMOV)');
+  const d6 = fx5uDev('D6', 'SCALED_SP', 'Adjusted Setpoint D6 (D0 + K5)');
+  const d10 = fx5uDev('D10', 'HALF_QUOT', 'Division Result D10 quotient / D11 remainder');
+
+  // Net 1 Rung 1: Start/Stop + Seal-In + Parallel branch X2
+  let rung1 = createRung({
+    id: 'fx5u_ver_r1',
+    rungNumber: 1,
+    label: 'Start/Stop Seal-In & Parallel Bypass',
+    comment: 'Motor X0 latched via Y0 or bypassed in parallel via X2, stopped by NC X1.',
+    mainElements: [
+      createContact({ id: 'ver_x0', contactType: 'NO', device: x0, comment: 'Start NO' }),
+      createContact({ id: 'ver_x1', contactType: 'NC', device: x1, comment: 'Stop NC' }),
+    ],
+    outputInstructions: [
+      createCoil({ id: 'ver_y0', coilType: 'NORMAL', device: y0, comment: 'Motor Contactor' }),
+    ],
+  });
+  rung1 = addParallelBranchToRung(rung1, {
+    splitFromNodeId: rung1.connectivity.leftRailNodeId,
+    mergeToNodeId: 'node_ver_x1',
+    branchElements: [
+      createContact({ id: 'ver_y0_seal', contactType: 'NO', device: y0, comment: 'Seal-In Y0' }),
+    ],
+  }).rung;
+  rung1 = addParallelBranchToRung(rung1, {
+    splitFromNodeId: rung1.connectivity.leftRailNodeId,
+    mergeToNodeId: 'node_ver_x1',
+    branchElements: [
+      createContact({ id: 'ver_x2_byp', contactType: 'NO', device: x2, comment: 'Parallel Bypass X2' }),
+    ],
+  }).rung;
+
+  // Net 1 Rung 2: 5s Timer OUT T0 K50 + Output Y3
+  const rung2 = createRung({
+    id: 'fx5u_ver_r2',
+    rungNumber: 2,
+    label: 'Delay Timer (OUT T0 K50)',
+    comment: 'Starts T0 (5.0s @ 100ms base) while Y0 runs.',
+    mainElements: [
+      createContact({ id: 'ver_y0_tmr', contactType: 'NO', device: y0, comment: 'Motor Running' }),
+    ],
+    outputInstructions: [
+      createInstruction({
+        id: 'ver_t0_out',
+        category: 'TIMER',
+        opcode: 'TON',
+        device: t0,
+        operands: [{ name: 'PT', direction: 'IN', reference: fx5uDev('K50', 'DELAY_5S', '5.0s Preset') }],
+        comment: 'FX5U OUT T0 K50',
+        manufacturerMetadata: { manufacturer: 'mitsubishi', nativeMnemonic: 'OUT T' },
+      }),
+    ],
+  });
+
+  const rung3 = createRung({
+    id: 'fx5u_ver_r3',
+    rungNumber: 3,
+    label: 'Timer Done & Batch Counter (OUT C0 K10)',
+    comment: 'Drives Y3 when T0 completes; counts rising pulses X3 on C0.',
+    mainElements: [
+      createContact({ id: 'ver_x3_p', contactType: 'POSITIVE_EDGE', device: x3, comment: 'Part Pulse LDP X3' }),
+    ],
+    outputInstructions: [
+      createInstruction({
+        id: 'ver_c0_out',
+        category: 'COUNTER',
+        opcode: 'CTU',
+        device: c0,
+        operands: [{ name: 'PV', direction: 'IN', reference: fx5uDev('K10', 'BATCH_TARGET', '10 Parts') }],
+        comment: 'FX5U OUT C0 K10',
+        manufacturerMetadata: { manufacturer: 'mitsubishi', nativeMnemonic: 'OUT C' },
+      }),
+    ],
+  });
+
+  const rung4 = createRung({
+    id: 'fx5u_ver_r4',
+    rungNumber: 4,
+    label: 'Timer Indicator + SET Y1 Batch Latch',
+    comment: 'Latches Y1 when C0 completes; mirrors T0 completion on Y3.',
+    mainElements: [
+      createContact({ id: 'ver_t0_dn', contactType: 'NO', device: t0, comment: 'T0 Complete' }),
+      createContact({ id: 'ver_c0_dn', contactType: 'NO', device: c0, comment: 'C0 Complete' }),
+    ],
+    outputInstructions: [
+      createCoil({ id: 'ver_y3_out', coilType: 'NORMAL', device: y3, comment: 'Timer Ready Lamp' }),
+      createCoil({ id: 'ver_y1_set', coilType: 'SET', device: y1, comment: 'SET Y1 Latch' }),
+    ],
+  });
+
+  const rung5 = createRung({
+    id: 'fx5u_ver_r5',
+    rungNumber: 5,
+    label: 'Counter & Latch Reset (RST)',
+    comment: 'Resets C0 and unlatches Y1/Y2 on X4.',
+    mainElements: [
+      createContact({ id: 'ver_x4_rst', contactType: 'NO', device: x4, comment: 'Reset Input' }),
+    ],
+    outputInstructions: [
+      createCoil({ id: 'ver_rst_c0', coilType: 'RESET', device: c0, comment: 'RST C0' }),
+      createCoil({ id: 'ver_rst_y1', coilType: 'RESET', device: y1, comment: 'RST Y1' }),
+      createCoil({ id: 'ver_rst_y2', coilType: 'RESET', device: y2, comment: 'RST Y2' }),
+    ],
+  });
+
+  // Net 2 Rung 6: Data Register MOV / DMOV / ADD
+  const rung6 = createRung({
+    id: 'fx5u_ver_r6',
+    rungNumber: 6,
+    label: 'Data Register Math (MOV / DMOV / ADD)',
+    comment: 'Loads K100->D0, mirrors D0->D2..D3 via DMOV, computes D6 = D0 + 5.',
+    mainElements: [
+      createContact({ id: 'ver_y0_math', contactType: 'NO', device: y0, comment: 'Enable Math When Motor Runs' }),
+    ],
+    outputInstructions: [
+      createInstruction({
+        id: 'ver_mov',
+        category: 'MOVE',
+        opcode: 'MOV',
+        device: d0,
+        operands: [
+          { name: 's', direction: 'IN', reference: fx5uDev('K100', 'SETPOINT_100', 'Constant 100') },
+          { name: 'd', direction: 'OUT', reference: d0 },
+        ],
+        comment: 'MOV K100 D0',
+      }),
+      createInstruction({
+        id: 'ver_dmov',
+        category: 'MOVE',
+        opcode: 'DMOV',
+        device: d2,
+        operands: [
+          { name: 's', direction: 'IN', reference: d0 },
+          { name: 'd', direction: 'OUT', reference: d2 },
+        ],
+        comment: 'DMOV D0 D2 (32-bit D2..D3)',
+      }),
+      createInstruction({
+        id: 'ver_add',
+        category: 'ARITHMETIC',
+        opcode: 'ADD',
+        device: d6,
+        operands: [
+          { name: 's1', direction: 'IN', reference: d0 },
+          { name: 's2', direction: 'IN', reference: fx5uDev('K5', 'OFFSET_5', 'Constant 5') },
+          { name: 'd', direction: 'OUT', reference: d6 },
+        ],
+        comment: 'ADD D0 K5 D6',
+      }),
+    ],
+  });
+
+  // Net 2 Rung 7: Guarded DIV + Comparison LD>=
+  const rung7 = createRung({
+    id: 'fx5u_ver_r7',
+    rungNumber: 7,
+    label: 'Comparison & Guarded Division (LD>= / AND<> / DIV)',
+    comment: 'Checks D6 >= 105 and D6 <> 0, divides D6/2 into D10(Q)/D11(R) and latches Y2.',
+    mainElements: [
+      createInstruction({
+        id: 'ver_cmp_ge',
+        category: 'COMPARE',
+        opcode: 'LD>=',
+        device: d6,
+        operands: [
+          { name: 's1', direction: 'IN', reference: d6 },
+          { name: 's2', direction: 'IN', reference: fx5uDev('K105', 'THRESH_105', 'Threshold 105') },
+        ],
+        comment: 'D6 >= 105',
+      }),
+      createInstruction({
+        id: 'ver_div_guard',
+        category: 'COMPARE',
+        opcode: 'AND<>',
+        device: d6,
+        operands: [
+          { name: 's1', direction: 'IN', reference: d6 },
+          { name: 's2', direction: 'IN', reference: fx5uDev('K0', 'ZERO', 'Zero Guard') },
+        ],
+        comment: 'Non-zero guard D6 <> 0',
+      }),
+    ],
+    outputInstructions: [
+      createInstruction({
+        id: 'ver_div',
+        category: 'ARITHMETIC',
+        opcode: 'DIV',
+        device: d10,
+        operands: [
+          { name: 's1', direction: 'IN', reference: d6 },
+          { name: 's2', direction: 'IN', reference: fx5uDev('K2', 'DIV_TWO', 'Divisor 2') },
+          { name: 'd', direction: 'OUT', reference: d10 },
+        ],
+        comment: 'DIV D6 K2 D10 (Q=D10, R=D11)',
+      }),
+      createCoil({ id: 'ver_y2_set', coilType: 'SET', device: y2, comment: 'Threshold Reached SET Y2' }),
+    ],
+  });
+
+  return createProject({
+    id: 'proj_fx5u_export_verification',
+    name: 'FX5U_Export_Verification_Suite',
+    description:
+      'Repeatable 8-feature Mitsubishi FX5U export verification project covering Start/Stop, Seal-In, Parallel Branches, Timer, Counter, SET/RST, Data Registers, and Comparisons across 2 networks.',
+    manufacturer: 'mitsubishi',
+    plcModel: 'FX5U-32MR/ES',
+    firmwareVersion: 'V1.280',
+    programs: [
+      createProgram({
+        id: 'prog_fx5u_ver',
+        name: 'MAIN_FX5U_VERIFY',
+        description: '8-Feature Mitsubishi FX5U Verification Program',
+        executionOrder: 1,
+        networks: [
+          createNetwork({
+            id: 'net_motor_seq',
+            name: 'Motor_Control_Sequence',
+            description: 'Start/Stop, Seal-In, Parallel Branch, T0 Delay, C0 Batch, SET/RST',
+            executionOrder: 1,
+            rungs: [rung1, rung2, rung3, rung4, rung5],
+          }),
+          createNetwork({
+            id: 'net_math_cmp',
+            name: 'Data_Math_Compare_Sequence',
+            description: 'MOV, DMOV, ADD, Guarded DIV, LD>= Comparison',
+            executionOrder: 2,
+            rungs: [rung6, rung7],
+          }),
+        ],
+      }),
+    ],
+    projectSettings: {
+      defaultTimebaseMs: 100,
+      educationalSafetyBanner: EDUCATIONAL_SAFETY_BANNER,
+    },
+  });
+}

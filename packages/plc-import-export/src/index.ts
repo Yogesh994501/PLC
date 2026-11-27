@@ -10,30 +10,13 @@ import {
   getFormatCapability,
 } from './compatibility/index.ts';
 import { detectProjectFormat } from './detectors/index.ts';
-import {
-  evaluateExportCompatibility,
-  formatUnifiedEngineeringReport,
-  resolveDefaultTargetSelection,
-} from './export-compatibility.ts';
-import {
-  exportProjectToCsvIOList,
-  exportProjectToCsvSymbolTable,
-  exportProjectToHtmlDocumentation,
-  exportProjectToInstructionList,
-  exportProjectToNativeJson,
-  generateProjectPdfBytes,
-  sanitizeBaseFileName,
-  serializeProjectToPLCopenXml,
-} from './exporters/generic.ts';
-import { serializeProjectToRockwellL5X } from './serializers/rockwellL5x.ts';
-import { compileSiemensPreview } from '../../../manufacturers/siemens/compiler/index.ts';
+import { defaultExportManager } from './architecture/ExportManager.ts';
 import { parsePLCopenXml } from './parsers/plcopenXml.ts';
 import { parseRockwellL5X } from './parsers/rockwellL5x.ts';
-import { sanitizeSvgForExport, validateUploadedFileSecurity } from './security/index.ts';
+import { validateUploadedFileSecurity } from './security/index.ts';
 import type {
   ConversionLossItem,
   ConversionLossReport,
-  ExportPipelineStep,
   ExportReport,
   ImportPipelineStep,
   ImportReport,
@@ -52,6 +35,42 @@ export * from './serializers/plcopenXml.ts';
 export * from './serializers/rockwellL5x.ts';
 export * from './parsers/rockwellL5x.ts';
 export * from './exporters/generic.ts';
+export * from './serializers/gx3IecXml.ts';
+export * from './serializers/gx3LabelCsv.ts';
+export * from './serializers/fx5uStructuredText.ts';
+export * from './serializers/ladderSvg.ts';
+export * from './architecture/ExportFormatRegistry.ts';
+export * from './architecture/ExportCompatibilityChecker.ts';
+export * from './architecture/ExportReportGenerator.ts';
+export * from './architecture/ManufacturerExportAdapter.ts';
+export * from './architecture/MitsubishiFX5UExporter.ts';
+export * from './architecture/ExportManager.ts';
+export { createFx5uExportVerificationProject } from '../../../manufacturers/mitsubishi/fx5u/project/examples.ts';
+
+function decodeUploadedText(rawBytes: Uint8Array): string {
+  if (rawBytes.byteLength >= 2) {
+    if (rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
+      return new TextDecoder('utf-16le', { fatal: false }).decode(rawBytes.subarray(2));
+    }
+    if (rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
+      const swapped = new Uint8Array(Math.max(0, rawBytes.byteLength - 2));
+      for (let i = 2; i + 1 < rawBytes.byteLength; i += 2) {
+        swapped[i - 2] = rawBytes[i + 1];
+        swapped[i - 1] = rawBytes[i];
+      }
+      return new TextDecoder('utf-16le', { fatal: false }).decode(swapped);
+    }
+  }
+  if (
+    rawBytes.byteLength >= 3 &&
+    rawBytes[0] === 0xef &&
+    rawBytes[1] === 0xbb &&
+    rawBytes[2] === 0xbf
+  ) {
+    return new TextDecoder('utf-8', { fatal: false }).decode(rawBytes.subarray(3));
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+}
 
 /**
  * 13-Step Safe Project Import Pipeline (Phase 9).
@@ -179,7 +198,7 @@ export function importProjectFile(params: {
   const text =
     typeof params.content === 'string'
       ? params.content
-      : new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+      : decodeUploadedText(rawBytes);
 
   // Steps 5–9: Parse into Universal PLCProject without discarding unresolved elements
   let project: PLCProject | undefined;
@@ -207,9 +226,11 @@ export function importProjectFile(params: {
       steps.push({ step: 5, name: 'Parse Structured Document', status: 'FAILED', detail: msg });
       errors.push(msg);
     }
-  } else if (detection.format === 'plcopen_xml') {
+  } else if (detection.format === 'plcopen_xml' || detection.format === 'gx3_iec61131_xml') {
     const res = parsePLCopenXml(text, {
-      overrideManufacturer: params.overrideManufacturer,
+      overrideManufacturer:
+        params.overrideManufacturer ??
+        (detection.format === 'gx3_iec61131_xml' ? 'mitsubishi' : undefined),
       fileName: params.fileName,
     });
     warnings.push(...res.warnings);
@@ -218,11 +239,34 @@ export function importProjectFile(params: {
     project = res.project;
     steps.push({
       step: 5,
-      name: 'Parse PLCopen XML TC6 0201',
+      name:
+        detection.format === 'gx3_iec61131_xml'
+          ? 'Parse GX Works3 IEC 61131-10 / PLCopen XML'
+          : 'Parse PLCopen XML TC6 0201',
       status: res.ok ? (res.unresolvedElements.length > 0 ? 'WARNING' : 'PASSED') : 'FAILED',
       detail: res.ok
-        ? `Parsed PLCopen XML "${project?.name}" (${res.unresolvedElements.length} unresolved element(s) preserved).`
+        ? `Parsed XML project "${project?.name}" (${res.unresolvedElements.length} unresolved element(s) preserved).`
         : res.errors.join(' | '),
+    });
+  } else if (detection.format === 'gx3_label_csv') {
+    const msg =
+      'GX Works3 Global Label CSV (.gx3.labels.csv) stores device tags and comments only (no ladder rungs). Import a .gx3.xml, .fx5u.il.txt, or .plc.json file to load ladder logic.';
+    errors.push(msg);
+    steps.push({
+      step: 5,
+      name: 'Inspect GX Works3 Global Label CSV',
+      status: 'FAILED',
+      detail: msg,
+    });
+  } else if (detection.format === 'mitsubishi_st') {
+    const msg =
+      'FX5U Structured Text (.fx5u.st.txt) is an experimental generated ST reference output; structured ST-to-ladder reverse compilation is not enabled. Import .fx5u.il.txt, .gx3.xml, or .plc.json instead.';
+    errors.push(msg);
+    steps.push({
+      step: 5,
+      name: 'Inspect FX5U Structured Text',
+      status: 'FAILED',
+      detail: msg,
     });
   } else if (detection.format === 'rockwell_l5x') {
     const res = parseRockwellL5X(text, params.fileName);
@@ -344,238 +388,7 @@ export function exportProjectFile(params: {
   targetSelection?: TargetExportSelection;
   svgMarkup?: string;
 }): ExportReport {
-  const exportedAt = new Date().toISOString();
-  const steps: ExportPipelineStep[] = [];
-  const warnings: string[] = [];
-  const errors: string[] = [];
-
-  const normalizedFormat: ProjectFormatId =
-    params.format === 'siemens_scl_awl' ? 'siemens_scl' : params.format;
-  const targetSelection = params.targetSelection ?? resolveDefaultTargetSelection(params.project);
-  const cap = getFormatCapability(normalizedFormat);
-  if (!cap) {
-    return {
-      ok: false,
-      exportedAt,
-      format: params.format,
-      formatName: params.format,
-      category: 'GENERIC_EXCHANGE',
-      capabilityStatus: 'Planned',
-      officialSoftwareTested: false,
-      steps: [{ step: 1, name: 'Lookup Export Format', status: 'FAILED', detail: `Unknown format "${params.format}".` }],
-      warnings,
-      errors: [`Unsupported export format "${params.format}".`],
-      honestyNotice: 'Export rejected: unknown format.',
-    };
-  }
-
-  // Strictly block fake proprietary native binary exporters
-  if (cap.exportStatus === 'Planned' || cap.exportStatus === 'Scaffolded') {
-    const msg = `Export to "${cap.name}" is ${cap.exportStatus}. PLC GENIUS does NOT generate fake proprietary vendor binaries (${cap.extensions.join(', ')}). Use a supported Exchange Format, Engineering Documentation, or Internal Backup instead.`;
-    return {
-      ok: false,
-      exportedAt,
-      format: normalizedFormat,
-      formatName: cap.name,
-      category: cap.category,
-      capabilityStatus: cap.exportStatus,
-      officialSoftwareTested: false,
-      steps: [{ step: 1, name: 'Verify Exporter Capability', status: 'FAILED', detail: msg }],
-      warnings,
-      errors: [msg],
-      honestyNotice: msg,
-    };
-  }
-
-  steps.push({
-    step: 1,
-    name: 'Verify Format Capability',
-    status: 'PASSED',
-    detail: `${cap.name} (${cap.category}) — Status: ${cap.exportStatus}.`,
-  });
-
-  // Pre-export Manufacturer/CPU/Firmware/Address/Instruction compatibility audit
-  const compat = evaluateExportCompatibility(params.project, targetSelection, normalizedFormat);
-  compat.warnings.forEach((w) => warnings.push(`[${w.code}] ${w.message}`));
-
-  if (!compat.canExport) {
-    const firstErrors = compat.errors.map((e) => `[${e.code}] ${e.message}`);
-    return {
-      ok: false,
-      exportedAt,
-      format: normalizedFormat,
-      formatName: cap.name,
-      category: cap.category,
-      capabilityStatus: cap.exportStatus,
-      officialSoftwareTested: false,
-      steps: [
-        ...steps,
-        {
-          step: 2,
-          name: 'Pre-Export Compatibility Verification',
-          status: 'FAILED',
-          detail: firstErrors.join(' | ') || 'Compatibility gate failed.',
-        },
-      ],
-      warnings,
-      errors: firstErrors.length > 0 ? firstErrors : ['Compatibility check blocked exchange export.'],
-      honestyNotice: `Exchange export blocked by target compatibility checks for ${targetSelection.cpuModel}.`,
-    };
-  }
-
-  steps.push({
-    step: 2,
-    name: 'Pre-Export Validation Audit',
-    status: compat.errorCount > 0 || compat.warningCount > 0 ? 'WARNING' : 'PASSED',
-    detail: `Target ${targetSelection.manufacturer.toUpperCase()} ${targetSelection.cpuModel}: ${compat.errorCount} error(s), ${compat.warningCount} warning(s).`,
-  });
-
-  const base = sanitizeBaseFileName(params.project.name);
-  let content = '';
-  let binaryBytes: Uint8Array | undefined;
-  let fileName = `${base}.plc.json`;
-  let mimeType = 'application/json';
-
-  switch (normalizedFormat) {
-    case 'plcgenius_json':
-      content = exportProjectToNativeJson(params.project);
-      fileName = `${base}.plc.json`;
-      mimeType = 'application/json';
-      break;
-    case 'compat_json':
-      content = JSON.stringify(compat, null, 2);
-      fileName = `${base}.compat.json`;
-      mimeType = 'application/json';
-      break;
-    case 'plcopen_xml':
-      content = serializeProjectToPLCopenXml(params.project);
-      fileName = `${base}.plcopen.xml`;
-      mimeType = 'application/xml';
-      warnings.push('PLCopen XML is a generic standards exchange format; not verified in official vendor software.');
-      break;
-    case 'mitsubishi_il': {
-      const il = exportProjectToInstructionList(params.project);
-      content = il.text;
-      warnings.push(...il.warnings);
-      fileName = `${base}.fx5u.il.txt`;
-      mimeType = 'text/plain';
-      break;
-    }
-    case 'siemens_scl': {
-      const scl = compileSiemensPreview(params.project, { cpuModel: targetSelection.cpuModel });
-      content = scl.text;
-      warnings.push(...scl.warnings);
-      fileName = `${base}.scl`;
-      mimeType = 'text/plain';
-      break;
-    }
-    case 'rockwell_l5x': {
-      const l5x = serializeProjectToRockwellL5X(params.project, {
-        cpuModel: targetSelection.cpuModel,
-        softwareRevision: '35.00',
-      });
-      content = l5x.xml;
-      warnings.push(...l5x.warnings);
-      fileName = `${base}.L5X`;
-      mimeType = 'application/xml';
-      break;
-    }
-    case 'iec_st': {
-      const st = exportProjectToInstructionList(params.project);
-      content = st.text;
-      warnings.push(...st.warnings);
-      fileName = `${base}.st.txt`;
-      mimeType = 'text/plain';
-      break;
-    }
-    case 'generic_csv_io':
-      content = exportProjectToCsvIOList(params.project);
-      fileName = `${base}_io_list.csv`;
-      mimeType = 'text/csv';
-      break;
-    case 'generic_csv_symbols':
-      content = exportProjectToCsvSymbolTable(params.project);
-      fileName = `${base}_symbols.csv`;
-      mimeType = 'text/csv';
-      break;
-    case 'generic_html_doc':
-      content = exportProjectToHtmlDocumentation(params.project, false);
-      fileName = `${base}_documentation.html`;
-      mimeType = 'text/html';
-      break;
-    case 'human_report':
-      content = formatUnifiedEngineeringReport(params.project, compat);
-      fileName = `${base}_engineering_guide.report.txt`;
-      mimeType = 'text/plain';
-      break;
-    case 'ladder_svg':
-      content = sanitizeSvgForExport(
-        params.svgMarkup?.trim() || '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 120"><text x="16" y="40">PLC GENIUS Diagram</text></svg>'
-      );
-      fileName = `${base}_ladder.svg`;
-      mimeType = 'image/svg+xml';
-      break;
-    case 'generic_pdf_doc':
-      binaryBytes = generateProjectPdfBytes(params.project);
-      content = new TextDecoder('ascii').decode(binaryBytes);
-      fileName = `${base}_documentation.pdf`;
-      mimeType = 'application/pdf';
-      warnings.push(
-        'Generated standalone PDF 1.4 engineering documentation dossier (not compiled in official vendor software).'
-      );
-      break;
-    default:
-      errors.push(`No serializer registered for format "${normalizedFormat}".`);
-  }
-
-  if (errors.length > 0) {
-    return {
-      ok: false,
-      exportedAt,
-      format: params.format,
-      formatName: cap.name,
-      category: cap.category,
-      capabilityStatus: cap.exportStatus,
-      officialSoftwareTested: false,
-      steps,
-      warnings,
-      errors,
-      honestyNotice: 'Export failed.',
-    };
-  }
-
-  const byteLength = binaryBytes
-    ? binaryBytes.byteLength
-    : new TextEncoder().encode(content).byteLength;
-  steps.push({
-    step: 3,
-    name: 'Serialize & Verify Output Artifact',
-    status: 'PASSED',
-    detail: `Generated "${fileName}" (${byteLength} bytes, ${mimeType}).`,
-  });
-
-  return {
-    ok: true,
-    exportedAt,
-    format: params.format,
-    formatName: cap.name,
-    category: cap.category,
-    capabilityStatus: cap.exportStatus,
-    officialSoftwareTested: false,
-    steps,
-    artifact: {
-      fileName,
-      mimeType,
-      content,
-      ...(binaryBytes ? { binaryBytes } : {}),
-      byteLength,
-      format: params.format,
-      category: cap.category,
-    },
-    warnings,
-    errors: [],
-    honestyNotice: `${cap.name} (${cap.category}, Status: ${cap.exportStatus}). Not verified in official vendor engineering software.`,
-  };
+  return defaultExportManager.exportProject(params);
 }
 
 /**
